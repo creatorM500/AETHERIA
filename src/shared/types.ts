@@ -306,6 +306,7 @@ export interface TerrainChunkPayload {
   waterFeatures?: TerrainWaterFeature[];
   demSource: 'terrarium-dem' | 'fallback';
   buildingsSource: 'versatiles-osm' | 'openfreemap-osm' | 'none';
+  transientError?: boolean;
 }
 
 export interface TerrainHudStats {

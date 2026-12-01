@@ -14,8 +14,10 @@ import {
   sampleElevationGrid,
   sampleTileAreaFiltered,
   sceneXZToLatLng,
+  selectBuildingsWithinBudget,
   stepAdaptiveQualityTier,
   uvToSceneXZ,
+  carveCoastalWaterElevations,
 } from '../shared/terrainMath.ts';
 import { buildChunkBuildingsFast } from '../three/fastBuildingExtruder.ts';
 import {
@@ -373,6 +375,43 @@ test('parseOsmNumericTag parses OSM heights with units, commas, and invalid stri
   assert.equal(parseOsmNumericTag(null), 0);
   assert.equal(parseOsmNumericTag('unknown'), 0);
   assert.equal(parseOsmNumericTag(Number.NaN), 0);
+});
+
+test('selectBuildingsWithinBudget preserves tall towers and distributes remaining quota across full index range', () => {
+  const sample = Array.from({ length: 100 }, (_, i) => ({
+    id: `b-${i}`,
+    heightM: i === 85 || i === 92 ? 120 : 10,
+  }));
+  const picked = selectBuildingsWithinBudget(sample, 20);
+  assert.equal(picked.length, 20);
+  const pickedIds = new Set(picked.map((b) => b.id));
+  assert.ok(pickedIds.has('b-85') && pickedIds.has('b-92'), 'must retain tall landmarks anywhere in tile');
+  const firstHalfCount = picked.filter((b) => Number(b.id.slice(2)) < 50).length;
+  const secondHalfCount = picked.filter((b) => Number(b.id.slice(2)) >= 50).length;
+  assert.ok(firstHalfCount >= 6 && secondHalfCount >= 6, `expected balanced tile coverage (${firstHalfCount} vs ${secondHalfCount})`);
+});
+
+test('carveCoastalWaterElevations does not unilaterally alter non-ocean chunk border cells', () => {
+  const elev = [
+    7.4, 7.4, 7.4, 7.4,
+    7.4, 5.0, 1.0, 7.4,
+    7.4, 1.0, 1.0, 7.4,
+    7.4, 7.4, 7.4, 7.4,
+  ];
+  const ocean = [
+    {
+      id: 'oc-inner',
+      kind: 'ocean' as const,
+      isPolygon: true,
+      rings: [[[0.45, 0.45], [0.85, 0.45], [0.85, 0.85], [0.45, 0.85]]] as Array<Array<[number, number]>>,
+    },
+  ];
+  const out = carveCoastalWaterElevations(elev, 4, 4, ocean);
+  // Border col=3 (not in ocean polygon, touches interior ocean cell at col=2) stays 7.4m to match neighbor tile
+  assert.equal(out[1 * 4 + 3], 7.4);
+  assert.equal(out[2 * 4 + 3], 7.4);
+  // Interior 1-ring cell at (1, 1) softens smoothly
+  assert.ok(out[1 * 4 + 1] < 5.0);
 });
 
 

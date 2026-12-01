@@ -1,5 +1,5 @@
 import { clamp, haversineKm, latToTileY, lngToTileX, tileXToLng, tileYToLat } from './geo.ts';
-import type { QualityTier, TerrainWaterFeature } from './types.ts';
+import type { QualityTier, TerrainBuildingFootprint, TerrainWaterFeature } from './types.ts';
 
 export interface TerrainTileWindow {
   zoom: number;
@@ -639,9 +639,9 @@ export function carveCoastalWaterElevations(
   }
 
   // Soften 1-ring low coastal seawall/quay/pier vertices (0.5m..7.5m smeared by 30m Terrarium DSM)
-  // immediately adjacent to carved ocean cells so interpolated terrain triangles do not poke above seaY inside narrow slips.
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
+  // only on interior cells so tile borders never diverge unilaterally across chunk seams.
+  for (let r = 1; r < rows - 1; r++) {
+    for (let c = 1; c < cols - 1; c++) {
       const idx = r * cols + c;
       if (inOcean[idx]) continue;
       const elev = out[idx] ?? 0;
@@ -650,11 +650,9 @@ export function carveCoastalWaterElevations(
       let touchesOcean = false;
       for (let dr = -1; dr <= 1 && !touchesOcean; dr++) {
         const rr = r + dr;
-        if (rr < 0 || rr >= rows) continue;
         for (let dc = -1; dc <= 1; dc++) {
           if (dr === 0 && dc === 0) continue;
           const cc = c + dc;
-          if (cc < 0 || cc >= cols) continue;
           if (inOcean[rr * cols + cc]) {
             touchesOcean = true;
             break;
@@ -663,6 +661,72 @@ export function carveCoastalWaterElevations(
       }
       if (touchesOcean) {
         out[idx] = Number((1.2 + (elev - 1.2) * 0.25).toFixed(1));
+      }
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Selects up to `maxCount` buildings while preserving tall landmarks AND uniform spatial
+ * coverage across the full tile (unlike `.slice(0, maxCount)` which can leave half a tile bald
+ * when MVT features are grouped geographically by street/block).
+ */
+export function selectBuildingsWithinBudget<T extends Pick<TerrainBuildingFootprint, 'heightM'>>(
+  buildings: ReadonlyArray<T>,
+  maxCount: number
+): T[] {
+  const limit = Math.max(0, Math.floor(maxCount));
+  if (limit === 0) return [];
+  if (buildings.length <= limit) return buildings.slice();
+
+  const picked = new Uint8Array(buildings.length);
+  const out: T[] = [];
+
+  // Reserve up to 35% of budget for the tallest towers/landmarks so skyline silhouettes stay intact
+  const landmarkCap = Math.min(limit, Math.max(1, Math.floor(limit * 0.35)));
+  const tallIndices: number[] = [];
+  for (let i = 0; i < buildings.length; i++) {
+    if ((buildings[i].heightM ?? 0) >= 20) {
+      tallIndices.push(i);
+    }
+  }
+  if (tallIndices.length > landmarkCap) {
+    tallIndices.sort((a, b) => (buildings[b].heightM ?? 0) - (buildings[a].heightM ?? 0));
+  }
+  const takeLandmarks = Math.min(landmarkCap, tallIndices.length);
+  for (let i = 0; i < takeLandmarks; i++) {
+    const idx = tallIndices[i];
+    picked[idx] = 1;
+    out.push(buildings[idx]);
+  }
+
+  // Distribute the remaining budget uniformly across the full array index space
+  const remainingQuota = limit - out.length;
+  if (remainingQuota > 0) {
+    const unpickedCount = buildings.length - takeLandmarks;
+    const step = unpickedCount / remainingQuota;
+    let accum = 0;
+    let taken = 0;
+    for (let i = 0; i < buildings.length && taken < remainingQuota; i++) {
+      if (picked[i]) continue;
+      if (accum <= 0.0001 || taken === 0) {
+        picked[i] = 1;
+        out.push(buildings[i]);
+        taken += 1;
+        accum += step - 1;
+      } else {
+        accum -= 1;
+      }
+    }
+    if (taken < remainingQuota) {
+      for (let i = 0; i < buildings.length && taken < remainingQuota; i++) {
+        if (!picked[i]) {
+          picked[i] = 1;
+          out.push(buildings[i]);
+          taken += 1;
+        }
       }
     }
   }

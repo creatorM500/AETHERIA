@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildTerrainSurfaceBuffers,
   quantizeElevationsToDecimeter,
+  stitchTerrainEdgePair,
   updateTerrainSurfaceHeights,
 } from './terrainGridGeometry.ts';
 
@@ -93,4 +94,56 @@ test('updateTerrainSurfaceHeights updates surface, skirt, and sloped normals in-
   assert.ok(res.norm[centerIdx] < -0.05);
   assert.ok(res.norm[centerIdx + 1] > 0.9);
   assert.ok(Math.abs(res.norm[centerIdx + 2]) < 1e-5);
+});
+
+test('stitchTerrainEdgePair harmonizes east-west and north-south chunk boundaries to exact decimeter midpoints', () => {
+  const elevWest = [
+    10, 14, 22.4,
+    12, 16, 19.4,
+    15, 18, 21.4,
+  ];
+  const elevEast = [
+    11.5, 13, 15,
+    18.5, 17, 16,
+    21.4, 22, 23,
+  ];
+  const resEW = stitchTerrainEdgePair({
+    elevA: elevWest,
+    elevB: elevEast,
+    rows: 3,
+    cols: 3,
+    direction: 'east-west',
+  });
+  assert.equal(resEW.changedA, true);
+  assert.equal(resEW.changedB, true);
+  for (let r = 0; r < 3; r++) {
+    assert.equal(elevWest[r * 3 + 2], elevEast[r * 3 + 0]);
+  }
+  assert.equal(elevWest[0 * 3 + 2], 17); // (22.4 + 11.5) / 2 = 16.95 -> 17.0
+
+  const elevNorth = [
+    10, 12, 14,
+    20, 22, 24,
+    30, 40, 50,
+  ];
+  const elevSouth = [
+    26, 40, 44,
+    22, 35, 40,
+    20, 30, 35,
+  ];
+  const resNS = stitchTerrainEdgePair({
+    elevA: elevNorth,
+    elevB: elevSouth,
+    rows: 3,
+    cols: 3,
+    direction: 'north-south',
+  });
+  assert.equal(resNS.changedA, true);
+  assert.equal(resNS.changedB, true);
+  for (let c = 0; c < 3; c++) {
+    assert.equal(elevNorth[2 * 3 + c], elevSouth[0 * 3 + c]);
+  }
+  assert.equal(elevNorth[2 * 3 + 0], 28);
+  assert.equal(elevNorth[2 * 3 + 1], 40);
+  assert.equal(elevNorth[2 * 3 + 2], 47);
 });

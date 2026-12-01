@@ -462,6 +462,67 @@ export function getTileCanvasCacheStats() {
   };
 }
 
+const MAX_CONCURRENT_CHUNK_TEX = 10;
+let activeChunkTexCount = 0;
+const pendingChunkTexQueue: Array<{
+  priority: number;
+  isCancelled: () => boolean;
+  start: () => void;
+}> = [];
+
+function scheduleChunkTextureTask<T>(
+  priority: number,
+  isCancelled: () => boolean,
+  run: () => Promise<T>
+): Promise<T | null> {
+  if (isCancelled()) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const start = () => {
+      if (isCancelled()) {
+        resolve(null);
+        return;
+      }
+      activeChunkTexCount += 1;
+      void run()
+        .then(resolve, () => resolve(null))
+        .finally(() => {
+          activeChunkTexCount = Math.max(0, activeChunkTexCount - 1);
+          while (pendingChunkTexQueue.length > 0 && activeChunkTexCount < MAX_CONCURRENT_CHUNK_TEX) {
+            const next = pendingChunkTexQueue.shift()!;
+            if (!next.isCancelled()) {
+              next.start();
+              break;
+            }
+          }
+        });
+    };
+
+    if (activeChunkTexCount < MAX_CONCURRENT_CHUNK_TEX) {
+      start();
+    } else {
+      pendingChunkTexQueue.push({ priority, isCancelled, start });
+      pendingChunkTexQueue.sort((a, b) => a.priority - b.priority);
+    }
+  });
+}
+
+async function loadCorsImageWithRetry(
+  url: string,
+  isCancelled: () => boolean,
+  maxRetries = 2
+): Promise<HTMLImageElement | null> {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    if (isCancelled()) return null;
+    try {
+      return await loadCorsImage(url, attempt === 0 ? 11_000 : 14_000);
+    } catch {
+      if (attempt >= maxRetries || isCancelled()) return null;
+      await new Promise<void>((r) => window.setTimeout(r, 320 * (attempt + 1)));
+    }
+  }
+  return null;
+}
+
 /**
  * Progressively draws crisp imagery for a SINGLE Mercator terrain chunk (z, tx, ty):
  * - z === 14 + highResSubdivide: z=14 base -> crisp 2x2 z=15 sub-tiles (512px)
@@ -477,7 +538,8 @@ export async function streamSingleTileTextureIntoCanvas(
   texture: THREE.CanvasTexture,
   highResSubdivide: boolean,
   isCancelled: () => boolean,
-  onDirty: () => void
+  onDirty: () => void,
+  priority = 10
 ): Promise<void> {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
@@ -511,18 +573,50 @@ export async function streamSingleTileTextureIntoCanvas(
   }
   texture.needsUpdate = true;
 
-  try {
-    const baseImg = await loadCorsImage(getTileUrl(effectiveMode, z, tx, ty));
+  const baseImg = await scheduleChunkTextureTask(priority, isCancelled, () =>
+    loadCorsImageWithRetry(getTileUrl(effectiveMode, z, tx, ty), isCancelled, 2)
+  );
+  if (isCancelled() || !baseImg) return;
+
+  let drewBase = false;
+  if (effectiveMode === 'satellite' && z >= 12 && isEsriPlaceholderImage(baseImg)) {
+    // Fallback to z-1 parent imagery quadrant when Esri returns gray "Map data not yet available"
+    const pZ = z - 1;
+    const pN = Math.pow(2, pZ);
+    const pTx = ((Math.floor(tx / 2) % pN) + pN) % pN;
+    const pTy = Math.max(0, Math.min(pN - 1, Math.floor(ty / 2)));
+    const parentImg = await scheduleChunkTextureTask(priority + 1, isCancelled, () =>
+      loadCorsImageWithRetry(getTileUrl(effectiveMode, pZ, pTx, pTy), isCancelled, 1)
+    );
     if (isCancelled()) return;
+    if (parentImg && !isEsriPlaceholderImage(parentImg)) {
+      const qx = ((tx % 2) + 2) % 2;
+      const qy = ((ty % 2) + 2) % 2;
+      const sx = qx * (parentImg.width * 0.5);
+      const sy = qy * (parentImg.height * 0.5);
+      ctx.drawImage(
+        parentImg,
+        sx,
+        sy,
+        parentImg.width * 0.5,
+        parentImg.height * 0.5,
+        0,
+        0,
+        canvas.width,
+        canvas.height
+      );
+      drewBase = true;
+    }
+  }
+
+  if (!drewBase) {
     ctx.drawImage(baseImg, 0, 0, canvas.width, canvas.height);
     if (effectiveMode === 'thermal') {
       applySpectralTintRect(ctx, 'thermal', 0, 0, canvas.width, canvas.height);
     }
-    texture.needsUpdate = true;
-    onDirty();
-  } catch {
-    return;
   }
+  texture.needsUpdate = true;
+  onDirty();
 
   if (highResSubdivide && (z === 14 || z === 12) && effectiveMode !== 'thermal') {
     const subZ = z + 1;
@@ -536,16 +630,14 @@ export async function streamSingleTileTextureIntoCanvas(
         const gy = Math.floor(idx / 2);
         const stx = ((tx * 2 + gx) % subN + subN) % subN;
         const sty = Math.max(0, Math.min(subN - 1, ty * 2 + gy));
-        try {
-          const img = await loadCorsImage(getTileUrl(effectiveMode, subZ, stx, sty));
-          if (isCancelled()) return;
-          if (effectiveMode === 'satellite' && subZ >= 15 && isEsriPlaceholderImage(img)) {
-            return;
-          }
-          ctx.drawImage(img, gx * halfW, gy * halfH, halfW + 0.5, halfH + 0.5);
-        } catch {
-          // Preserve crisp parent quadrant
+        const img = await scheduleChunkTextureTask(priority + 20, isCancelled, () =>
+          loadCorsImageWithRetry(getTileUrl(effectiveMode, subZ, stx, sty), isCancelled, 1)
+        );
+        if (!img || isCancelled()) return;
+        if (effectiveMode === 'satellite' && subZ >= 15 && isEsriPlaceholderImage(img)) {
+          return;
         }
+        ctx.drawImage(img, gx * halfW, gy * halfH, halfW + 0.5, halfH + 0.5);
       })
     );
     if (!isCancelled()) {

@@ -626,3 +626,53 @@ test('buildChunkWaterRaw ignores isolated 1-pixel DEM void dip in inland river t
   }
 });
 
+test('buildChunkWaterRaw keeps river polygon vertices above sloped bank elevations without terrain poke-through', () => {
+  // Sloped valley/bank where terrain rises from 20m at u=0.5 to 36m along banks
+  const rows = 5;
+  const cols = 5;
+  const elev = [
+    36, 26, 20, 26, 36,
+    36, 26, 20, 26, 36,
+    36, 26, 20, 26, 36,
+    36, 26, 20, 26, 36,
+    36, 26, 20, 26, 36,
+  ];
+  const scaleY = 48 / 2400;
+  const exag = 1.5;
+  const water = buildChunkWaterRaw({
+    waterFeatures: [
+      {
+        id: 'sloped-bank-river',
+        kind: 'river',
+        isPolygon: true,
+        rings: [[[0.1, 0.0], [0.9, 0.0], [0.9, 1.0], [0.1, 1.0]]],
+      },
+    ],
+    elevationsM: elev,
+    rows,
+    cols,
+    minElevationM: 20,
+    baseElevationM: 20,
+    metersToSceneY: scaleY,
+    chunkWidth: 48,
+    chunkDepth: 48,
+    verticalExaggeration: exag,
+    isCoastalTile: true,
+  });
+
+  assertValidRawBuffers(water, 'slopedBankRiver');
+  // Every emitted water vertex at (u, v) must stay strictly above the local terrain height
+  for (let i = 0; i < water!.vertexCount; i++) {
+    const x = water!.pos[i * 3];
+    const y = water!.pos[i * 3 + 1];
+    const u = x / 48 + 0.5;
+    const fx = u * (cols - 1);
+    const c0 = Math.max(0, Math.min(cols - 1, Math.floor(fx)));
+    const c1 = Math.min(cols - 1, c0 + 1);
+    const t = fx - c0;
+    const terrainElev = elev[c0] * (1 - t) + elev[c1] * t;
+    const terrainY = (terrainElev - 20) * scaleY * exag;
+    assert.ok(y > terrainY + 0.02, `Water vertex at u=${u.toFixed(2)} clipped below terrain (${y} <= ${terrainY})`);
+  }
+});
+

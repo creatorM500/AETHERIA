@@ -10,6 +10,7 @@ import {
   computeSingleTileWindow,
   getTileNeighborhoodCoords,
   sampleElevationGrid,
+  selectBuildingsWithinBudget,
   type SingleTileWindow,
 } from '../shared/terrainMath.ts';
 import type {
@@ -23,6 +24,7 @@ import type {
 import { buildAllChunkGeometriesRaw } from '../shared/terrainGeometryBuilder.ts';
 import {
   buildTerrainSurfaceBuffers,
+  stitchTerrainEdgePair,
   updateTerrainSurfaceHeights,
 } from '../shared/terrainGridGeometry.ts';
 import { findNearestRoadInNormalizedTile } from '../shared/trafficCamera.ts';
@@ -88,6 +90,7 @@ interface ActiveTerrainChunk {
   buildingsPending: boolean;
   needsRehydrate: boolean;
   workerBuilding: boolean;
+  workerRetries?: number;
   buildEpoch: number;
   lastUsedMs: number;
   textureEpoch: number;
@@ -690,15 +693,16 @@ export class GlobalTerrainStreamManager {
         () => this.disposed || myEpoch !== chunk.textureEpoch,
         () => {
           this.onAssetUpdated?.();
-        }
+        },
+        chunk.dist2 + (chunk.tier === 2 ? 40 : 0)
       );
     }
   }
 
   private getTargetSimultaneousBuildings(): number {
-    if (this.qualityTier === 'eco') return 115_000;
-    if (this.qualityTier === 'balanced') return 145_000;
-    return 175_000;
+    if (this.qualityTier === 'eco') return 125_000;
+    if (this.qualityTier === 'balanced') return 155_000;
+    return 185_000;
   }
 
   private pruneChunkVectorPayload(chunk: ActiveTerrainChunk) {
@@ -721,7 +725,7 @@ export class GlobalTerrainStreamManager {
   private async dispatchChunkWorkerBuild(
     chunk: ActiveTerrainChunk,
     buildEpoch: number,
-    skipBuildingsForCap: boolean,
+    buildingBudget: number,
     rehydrateFirst: boolean
   ) {
     const key = chunk.key;
@@ -729,19 +733,26 @@ export class GlobalTerrainStreamManager {
       let payload = chunk.payload;
       if (rehydrateFirst) {
         const [gridSizeStr, maxBuildingsStr] = chunk.detailKey.split(':').slice(1);
-        const idbKey = `v4:${chunk.detailKey}`;
+        const idbKey = `v5:${chunk.detailKey}`;
         let hydrated =
           this.payloadCache.get(chunk.detailKey) ?? (await getPersistedTerrainChunk(idbKey));
         if (this.disposed) return;
+        if (hydrated && (hydrated.transientError || hydrated.demSource === 'fallback')) {
+          hydrated = null;
+        }
         if (!hydrated) {
           const url = `/api/terrain/chunk?z=${chunk.zoom}&tx=${chunk.tx}&ty=${chunk.ty}&gridSize=${
             gridSizeStr || '49'
           }&buildings=${chunk.tier === 1 ? 1 : 0}&maxBuildings=${maxBuildingsStr || '0'}`;
           const res = await fetch(url);
-          if (!res.ok) return;
+          if (!res.ok) {
+            throw new Error(`Rehydrate HTTP ${res.status}`);
+          }
           hydrated = (await res.json()) as TerrainChunkPayload;
           if (this.disposed) return;
-          void putPersistedTerrainChunk(idbKey, hydrated);
+          if (!hydrated.transientError && hydrated.demSource !== 'fallback') {
+            void putPersistedTerrainChunk(idbKey, hydrated);
+          }
         }
         payload = {
           ...chunk.payload,
@@ -759,9 +770,16 @@ export class GlobalTerrainStreamManager {
         return;
       }
 
-      const buildPayload: TerrainChunkPayload = skipBuildingsForCap
-        ? { ...payload, buildings: [] }
-        : payload;
+      const budgetedBuildings =
+        buildingBudget <= 0
+          ? []
+          : payload.buildings.length > buildingBudget
+            ? selectBuildingsWithinBudget(payload.buildings, buildingBudget)
+            : payload.buildings;
+      const buildPayload: TerrainChunkPayload =
+        budgetedBuildings === payload.buildings
+          ? payload
+          : { ...payload, buildings: budgetedBuildings };
       const base = this.sessionBaseElevM ?? payload.minElevationM;
       const skipWaterForWorker =
         chunk.waterMesh !== null &&
@@ -796,6 +814,7 @@ export class GlobalTerrainStreamManager {
         return;
       }
 
+      targetChunk.workerRetries = 0;
       this.applyChunkGeometryOutput(targetChunk, {
         stdGeo: rawBuffersToThreeGeometry(rawOut.stdGeo),
         towerGeo: rawBuffersToThreeGeometry(rawOut.towerGeo),
@@ -807,8 +826,15 @@ export class GlobalTerrainStreamManager {
       this.pruneChunkVectorPayload(targetChunk);
     } catch {
       const targetChunk = this.activeChunks.get(key);
-      if (targetChunk && !this.disposed && targetChunk.buildingsPending && !this.buildQueue.includes(key)) {
-        this.buildQueue.push(key);
+      if (targetChunk && !this.disposed) {
+        const retries = (targetChunk.workerRetries ?? 0) + 1;
+        if (retries <= 3) {
+          targetChunk.workerRetries = retries;
+          targetChunk.buildingsPending = true;
+          if (!this.buildQueue.includes(key)) {
+            this.buildQueue.push(key);
+          }
+        }
       }
     } finally {
       this.activeWorkerBuilds = Math.max(0, this.activeWorkerBuilds - 1);
@@ -1215,13 +1241,16 @@ export class GlobalTerrainStreamManager {
       const url = `/api/terrain/chunk?z=${spec.zoom}&tx=${spec.tx}&ty=${spec.ty}&gridSize=${gridSize}&buildings=${
         spec.tier === 1 ? 1 : 0
       }&maxBuildings=${maxBuildings}`;
-      const idbKey = `v4:${detailKey}`;
+      const idbKey = `v5:${detailKey}`;
 
       void (async () => {
         let shouldRetry = false;
         try {
           let payload = await getPersistedTerrainChunk(idbKey);
           if (this.disposed || controller.signal.aborted) return;
+          if (payload && (payload.transientError || payload.demSource === 'fallback')) {
+            payload = null;
+          }
 
           if (!payload) {
             const res = await fetch(url, { signal: controller.signal });
@@ -1231,14 +1260,25 @@ export class GlobalTerrainStreamManager {
             }
             payload = (await res.json()) as TerrainChunkPayload;
             if (this.disposed || controller.signal.aborted) return;
-            void putPersistedTerrainChunk(idbKey, payload);
+            if (
+              (payload.transientError || payload.demSource === 'fallback') &&
+              (spec.attempts ?? 0) < 1
+            ) {
+              shouldRetry = true;
+              return;
+            }
+            if (!payload.transientError && payload.demSource !== 'fallback') {
+              void putPersistedTerrainChunk(idbKey, payload);
+            }
           }
 
-          if (this.payloadCache.size >= MAX_PAYLOAD_CACHE) {
-            const oldest = this.payloadCache.keys().next().value;
-            if (oldest) this.payloadCache.delete(oldest);
+          if (!payload.transientError && payload.demSource !== 'fallback') {
+            if (this.payloadCache.size >= MAX_PAYLOAD_CACHE) {
+              const oldest = this.payloadCache.keys().next().value;
+              if (oldest) this.payloadCache.delete(oldest);
+            }
+            this.payloadCache.set(detailKey, payload);
           }
-          this.payloadCache.set(detailKey, payload);
 
           if (this.desiredKeys.has(spec.key) && !this.activeChunks.has(spec.key)) {
             this.enqueueChunkAttach({
@@ -1314,7 +1354,7 @@ export class GlobalTerrainStreamManager {
       this.metersToSceneY,
       this.verticalExaggeration,
       this.sessionBaseElevM,
-      tier === 1 ? 4.5 : 2.5
+      tier === 1 ? 0.55 : 0.85
     );
 
     // Match texture dimensions 1:1 to fetched Esri tile grids (2x2 256px = 512px, 1x 256px = 256px)
@@ -1395,6 +1435,7 @@ export class GlobalTerrainStreamManager {
       buildingsPending: needsWorkerBuild,
       needsRehydrate: false,
       workerBuilding: false,
+      workerRetries: 0,
       buildEpoch: 1,
       lastUsedMs: performance.now(),
       textureEpoch: 1,
@@ -1402,6 +1443,7 @@ export class GlobalTerrainStreamManager {
 
     this.chunksGroup.add(group);
     this.activeChunks.set(key, chunk);
+    this.stitchAttachedChunkBorders(chunk);
     if (tier === 1) {
       this.refreshTier1Mask();
     }
@@ -1419,7 +1461,8 @@ export class GlobalTerrainStreamManager {
       () => this.disposed || myEpoch !== chunk.textureEpoch,
       () => {
         this.onAssetUpdated?.();
-      }
+      },
+      dist2 + (tier === 2 ? 40 : 0)
     );
 
     if (hasImmediateNonBuilding) {
@@ -1473,9 +1516,64 @@ export class GlobalTerrainStreamManager {
     this.emitCurrentStats(false);
   }
 
+  private stitchAttachedChunkBorders(chunk: ActiveTerrainChunk) {
+    const zCount = chunk.zoom === 14 ? Z14_COUNT : Z12_COUNT;
+    const base = this.sessionBaseElevM ?? chunk.payload.minElevationM;
+    const { rows, cols } = chunk.payload;
+    let selfChanged = false;
+
+    const tryStitch = (
+      nbTx: number,
+      nbTy: number,
+      direction: 'east-west' | 'north-south',
+      neighborIsA: boolean
+    ) => {
+      if (nbTy < 0 || nbTy >= zCount) return;
+      const wTx = ((nbTx % zCount) + zCount) % zCount;
+      const nb = this.activeChunks.get(`${chunk.zoom}/${wTx}/${nbTy}`);
+      if (!nb || nb.payload.rows !== rows || nb.payload.cols !== cols) return;
+      const res = stitchTerrainEdgePair({
+        elevA: neighborIsA ? nb.payload.elevationsM : chunk.payload.elevationsM,
+        elevB: neighborIsA ? chunk.payload.elevationsM : nb.payload.elevationsM,
+        rows,
+        cols,
+        direction,
+      });
+      const nbChanged = neighborIsA ? res.changedA : res.changedB;
+      const curChanged = neighborIsA ? res.changedB : res.changedA;
+      if (curChanged) selfChanged = true;
+      if (nbChanged) {
+        updateTerrainGeometryHeights(
+          nb.terrainGeo,
+          nb.payload,
+          this.metersToSceneY,
+          this.verticalExaggeration,
+          base
+        );
+      }
+    };
+
+    tryStitch(chunk.tx - 1, chunk.ty, 'east-west', true);
+    tryStitch(chunk.tx + 1, chunk.ty, 'east-west', false);
+    tryStitch(chunk.tx, chunk.ty - 1, 'north-south', true);
+    tryStitch(chunk.tx, chunk.ty + 1, 'north-south', false);
+
+    if (selfChanged) {
+      updateTerrainGeometryHeights(
+        chunk.terrainGeo,
+        chunk.payload,
+        this.metersToSceneY,
+        this.verticalExaggeration,
+        base
+      );
+    }
+  }
+
   public hasPendingWork(): boolean {
     return (
       this.inflightControllers.size > 0 ||
+      this.fetchQueue.length > 0 ||
+      this.retryTimers.size > 0 ||
       this.pendingAttachQueue.length > 0 ||
       this.buildQueue.length > 0 ||
       this.activeWorkerBuilds > 0
@@ -1557,12 +1655,12 @@ export class GlobalTerrainStreamManager {
   public stepFrame() {
     if (this.disposed) return;
 
-    // Time-budgeted chunk attachment (<=7ms/frame) avoids burst stutters on fast GPUs while preventing slow Tier-2 fill on low-FPS devices
-    const maxAttachPerFrame = this.isSoftwareGl ? 6 : 4;
+    // Time-budgeted chunk attachment (<=10ms/frame) avoids burst stutters while filling Tier-1 cleanly
+    const maxAttachPerFrame = this.isSoftwareGl ? 8 : 6;
     const attachStartMs = performance.now();
     let attachedThisFrame = 0;
     while (this.pendingAttachQueue.length > 0 && attachedThisFrame < maxAttachPerFrame) {
-      if (attachedThisFrame >= 1 && performance.now() - attachStartMs >= 7) {
+      if (attachedThisFrame >= 2 && performance.now() - attachStartMs >= 10) {
         break;
       }
       const next = this.pendingAttachQueue.shift()!;
@@ -1587,6 +1685,14 @@ export class GlobalTerrainStreamManager {
     }
 
     const targetBuildings = this.getTargetSimultaneousBuildings();
+    let pendingOuterTier1 = 0;
+    for (const qKey of this.buildQueue) {
+      const qc = this.activeChunks.get(qKey);
+      if (qc && qc.tier === 1 && !qc.isCoreTile && qc.hasBuildings) {
+        pendingOuterTier1 += 1;
+      }
+    }
+
     const maxConcurrentWorkerBuilds = this.workerPool.isWorkerBacked ? 4 : 1;
     while (this.buildQueue.length > 0 && this.activeWorkerBuilds < maxConcurrentWorkerBuilds) {
       const key = this.buildQueue.shift()!;
@@ -1598,17 +1704,31 @@ export class GlobalTerrainStreamManager {
       chunk.needsRehydrate = false;
       chunk.builtExaggeration = this.verticalExaggeration;
 
-      const skipBuildingsForCap =
-        chunk.tier === 2 || (!chunk.isCoreTile && currentTotalBuildings >= targetBuildings);
+      let buildingBudget = 0;
+      if (chunk.tier === 1 && chunk.hasBuildings) {
+        if (chunk.isCoreTile) {
+          buildingBudget = Number.MAX_SAFE_INTEGER;
+        } else {
+          const remainingBudget = Math.max(0, targetBuildings - currentTotalBuildings);
+          const equalShare = Math.floor(remainingBudget / Math.max(1, pendingOuterTier1));
+          buildingBudget = Math.max(480, equalShare);
+          pendingOuterTier1 = Math.max(0, pendingOuterTier1 - 1);
+        }
+      }
+
       const buildEpoch = chunk.buildEpoch;
       chunk.workerBuilding = true;
       this.activeWorkerBuilds += 1;
 
-      void this.dispatchChunkWorkerBuild(chunk, buildEpoch, skipBuildingsForCap, rehydrateFirst);
+      void this.dispatchChunkWorkerBuild(chunk, buildEpoch, buildingBudget, rehydrateFirst);
 
-      // Optimistically reserve count to avoid over-dispatching beyond tier cap
-      if (!skipBuildingsForCap) {
-        currentTotalBuildings += chunk.payload.buildings.length || chunk.buildingsBuilt;
+      // Optimistically reserve count to distribute remaining budget smoothly across outer tiles
+      if (buildingBudget > 0) {
+        const expectedBuilt =
+          chunk.payload.buildings.length > 0
+            ? Math.min(chunk.payload.buildings.length, buildingBudget)
+            : chunk.buildingsBuilt;
+        currentTotalBuildings += expectedBuilt;
       }
     }
   }

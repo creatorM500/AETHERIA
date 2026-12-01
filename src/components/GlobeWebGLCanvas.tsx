@@ -1000,7 +1000,8 @@ export function GlobeWebGLCanvas({
         if (propsRef.current.viewportMode !== 'sector3d') {
           terrainStream?.trimMemory(true);
         } else {
-          terrainStream?.pruneTerrainCaches(forceAggressive || estMb >= 455 ? 62 : 74, true);
+          const criticalTerrain = forceAggressive || estMb >= 475;
+          terrainStream?.pruneTerrainCaches(criticalTerrain ? 68 : 74, criticalTerrain);
         }
       } else {
         trimTileCanvasCaches(0);

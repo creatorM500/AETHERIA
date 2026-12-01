@@ -214,13 +214,15 @@ export function planTerrainChunkEviction(
   }
 
   // Pass 2: Strip heavy building/road meshes on farthest outer non-core Tier-1 chunks
+  // proportionally to excess count (never wipe all 40 outer chunks when only a few exceed budget)
   const outerWithBuildings = chunks
     .filter((c) => !evictedSet.has(c.key) && c.tier === 1 && !c.isCoreTile && c.hasVectorMeshes)
     .slice()
     .sort((a, b) => b.dist2 - a.dist2 || a.lastUsedMs - b.lastUsedMs);
 
-  for (const c of outerWithBuildings) {
-    stripVectorMeshKeys.push(c.key);
+  const stripLimit = Math.min(outerWithBuildings.length, Math.max(1, remaining - safeKeep));
+  for (let i = 0; i < stripLimit; i++) {
+    stripVectorMeshKeys.push(outerWithBuildings[i].key);
   }
 
   // Pass 3: Under critical pressure, only evict outer non-core Tier-1 chunks that have a

@@ -282,3 +282,65 @@ export function updateTerrainSurfaceHeights(opts: {
     for (let r = 0; r < rows; r++) syncVert(r * cols + (cols - 1));
   }
 }
+
+/**
+ * Harmonizes shared boundary vertices between two adjacent same-resolution terrain chunks
+ * (A is west or north of B) to the exact decimeter midpoint so chunk seams seal with zero cliff cracks.
+ * Returns { changedA, changedB } indicating which elevation arrays were modified.
+ */
+export function stitchTerrainEdgePair(opts: {
+  elevA: number[];
+  elevB: number[];
+  rows: number;
+  cols: number;
+  direction: 'east-west' | 'north-south';
+}): { changedA: boolean; changedB: boolean } {
+  const { elevA, elevB, rows, cols, direction } = opts;
+  if (rows < 2 || cols < 2 || elevA.length < rows * cols || elevB.length < rows * cols) {
+    return { changedA: false, changedB: false };
+  }
+
+  let changedA = false;
+  let changedB = false;
+
+  if (direction === 'east-west') {
+    for (let r = 0; r < rows; r++) {
+      const idxA = r * cols + (cols - 1);
+      const idxB = r * cols;
+      const eA = elevA[idxA] ?? 0;
+      const eB = elevB[idxB] ?? 0;
+      if (Math.abs(eA - eB) > 0.01) {
+        const avg = Math.round(((eA + eB) * 0.5) * 10) / 10;
+        if (avg !== eA) {
+          elevA[idxA] = avg;
+          changedA = true;
+        }
+        if (avg !== eB) {
+          elevB[idxB] = avg;
+          changedB = true;
+        }
+      }
+    }
+  } else {
+    const southRowOffset = (rows - 1) * cols;
+    for (let c = 0; c < cols; c++) {
+      const idxA = southRowOffset + c;
+      const idxB = c;
+      const eA = elevA[idxA] ?? 0;
+      const eB = elevB[idxB] ?? 0;
+      if (Math.abs(eA - eB) > 0.01) {
+        const avg = Math.round(((eA + eB) * 0.5) * 10) / 10;
+        if (avg !== eA) {
+          elevA[idxA] = avg;
+          changedA = true;
+        }
+        if (avg !== eB) {
+          elevB[idxB] = avg;
+          changedB = true;
+        }
+      }
+    }
+  }
+
+  return { changedA, changedB };
+}

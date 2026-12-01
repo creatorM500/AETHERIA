@@ -181,4 +181,23 @@ test('planRegionalTextureEviction never evicts active or desired globe tile text
   assert.deepEqual(evictAllInactive, ['satellite/5/24/12', 'satellite/5/24/13', 'satellite/5/25/12']);
 });
 
+test('planTerrainChunkEviction limits outer vector stripping proportionally to excess instead of wiping all outer chunks', () => {
+  const chunks: TerrainChunkEvictionCandidate[] = Array.from({ length: 12 }, (_, idx) => ({
+    key: `14/5000/${7300 + idx}`,
+    tier: 1,
+    tx: 5000,
+    ty: 7300 + idx,
+    isCoreTile: idx < 2,
+    dist2: idx,
+    lastUsedMs: 100 + idx,
+    desired: true,
+    hasVectorMeshes: true,
+  }));
+
+  // 12 chunks, keep 10 => excess = 2; should strip at most 2 farthest outer chunks, keeping the other 8 outer chunks intact
+  const plan = planTerrainChunkEviction(chunks, 10, true);
+  assert.equal(plan.stripVectorMeshKeys.length, 2);
+  assert.deepEqual(plan.stripVectorMeshKeys, ['14/5000/7311', '14/5000/7310']);
+});
+
 

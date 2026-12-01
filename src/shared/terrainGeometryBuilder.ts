@@ -1412,33 +1412,23 @@ export function buildChunkWaterRaw(opts: {
     }
   }
 
-  // 2. Inland Lakes, Canals, Riverbanks & Waterway Ribbons (DEM-coupled across dams/gradients + seam-aligned)
-  let channelFloorGrid: number[] | null = null;
-  const ensureChannelFloorGrid = (): number[] => {
-    if (channelFloorGrid) return channelFloorGrid;
+  // 2. Inland Lakes, Canals, Riverbanks & Waterway Ribbons (void-healed, >= terrain surface, & seam-aligned)
+  let voidHealedFloorGrid: number[] | null = null;
+  const ensureVoidHealedFloorGrid = (): number[] => {
+    if (voidHealedFloorGrid) return voidHealedFloorGrid;
     const n = rows * cols;
     const out = new Array<number>(n);
-    const median3 = (a: number, b: number, c: number) =>
-      a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
     for (let r = 0; r < rows; r++) {
       for (let c = 0; c < cols; c++) {
         const idx = r * cols + c;
         const self = elevationsM[idx] ?? baseElevationM;
-        const atTopBottom = r === 0 || r === rows - 1;
-        const atLeftRight = c === 0 || c === cols - 1;
-        if (atTopBottom && atLeftRight) {
-          // Exact shared corner value matches all 4 touching chunks bit-for-bit
+        const atBorder = r === 0 || r === rows - 1 || c === 0 || c === cols - 1;
+        if (atBorder) {
+          // Exact shared border value matches touching chunks bit-for-bit
           out[idx] = self;
-        } else if (atTopBottom) {
-          const a = c > 0 ? (elevationsM[r * cols + (c - 1)] ?? self) : self;
-          const b = c < cols - 1 ? (elevationsM[r * cols + (c + 1)] ?? self) : self;
-          out[idx] = median3(a, self, b);
-        } else if (atLeftRight) {
-          const a = r > 0 ? (elevationsM[(r - 1) * cols + c] ?? self) : self;
-          const b = r < rows - 1 ? (elevationsM[(r + 1) * cols + c] ?? self) : self;
-          out[idx] = median3(a, self, b);
         } else {
-          // 2nd-lowest of 3x3 neighborhood: flattens bridges & bank cliffs while resisting 1-pixel SRTM voids
+          // Only heal isolated negative DEM/SRTM void pits upward to 3x3 2nd-lowest;
+          // NEVER depress valid banks/dams below `elevationsM` (which causes terrain poke-through)
           let min1 = Infinity;
           let min2 = Infinity;
           for (let rr = r - 1; rr <= r + 1; rr++) {
@@ -1452,14 +1442,15 @@ export function buildChunkWaterRaw(opts: {
               }
             }
           }
-          out[idx] = Number.isFinite(min2) ? min2 : self;
+          out[idx] = Number.isFinite(min2) && self < min2 - 1.5 ? min2 : self;
         }
       }
     }
-    channelFloorGrid = out;
+    voidHealedFloorGrid = out;
     return out;
   };
-  const inlandLift = clamp(0.95 * metersToSceneY * verticalExaggeration, 0.042, 0.072);
+  const inlandLift = clamp(1.35 * metersToSceneY * verticalExaggeration, 0.065, 0.115);
+  const inlandMaxEdgeUV = clamp(1.8 / Math.max(12, cols - 1), 0.025, 0.055);
 
   for (let i = 0; i < waterFeatures.length; i++) {
     const wf = waterFeatures[i];
@@ -1526,17 +1517,13 @@ export function buildChunkWaterRaw(opts: {
       }
       if (faces.length === 0) continue;
 
-      const isFlatPond = wf.kind === 'lake' && maxSample - minSample <= 2.5;
-      const flatCandidate = Math.min(avgSample + 0.15, minSample + 1.2);
-      const flatWaterElevM = isCoastalTile ? Math.max(0.05, flatCandidate) : flatCandidate;
-      const flatWy = (flatWaterElevM - baseElevationM) * metersToSceneY * verticalExaggeration + 0.045;
-      const floorGrid = isFlatPond ? null : ensureChannelFloorGrid();
-      const yOrSampler: number | ((u: number, v: number) => number) = floorGrid
-        ? (u: number, v: number) => {
-            const elevM = sampleElevationGrid(floorGrid, rows, cols, clamp(u, 0, 1), clamp(v, 0, 1));
-            return (elevM - baseElevationM) * metersToSceneY * verticalExaggeration + inlandLift;
-          }
-        : flatWy;
+      const floorGrid = ensureVoidHealedFloorGrid();
+      const yOrSampler = (u: number, v: number) => {
+        const cuu = clamp(u, 0, 1);
+        const cvv = clamp(v, 0, 1);
+        const elevM = sampleElevationGrid(floorGrid, rows, cols, cuu, cvv);
+        return (elevM - baseElevationM) * metersToSceneY * verticalExaggeration + inlandLift;
+      };
       const depthVal = wf.kind === 'lake' ? 0.68 : 0.56;
 
       const flatUV: Array<[number, number]> = contour.map((p) => [p.x, -p.y]);
@@ -1559,8 +1546,8 @@ export function buildChunkWaterRaw(opts: {
             () => depthVal,
             chunkWidth,
             chunkDepth,
-            floorGrid ? 0.085 : 0.25,
-            floorGrid ? 3 : 1
+            inlandMaxEdgeUV,
+            4
           );
         }
       }
