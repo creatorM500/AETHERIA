@@ -17,20 +17,36 @@ export interface WorkerGeometryResponse {
   output: ChunkGeometryBuildOutput;
 }
 
-function collectTransferables(bufs: RawIndexedBuffers | null, list: Transferable[]) {
+function collectTransferables(
+  bufs: RawIndexedBuffers | null,
+  seen: Set<ArrayBufferLike>,
+  list: Transferable[]
+) {
   if (!bufs) return;
-  list.push(bufs.pos.buffer, bufs.norm.buffer, bufs.col.buffer, bufs.index.buffer);
-  if (bufs.uv) list.push(bufs.uv.buffer);
+  const candidates: ArrayBufferLike[] = [
+    bufs.pos.buffer,
+    bufs.norm.buffer,
+    bufs.col.buffer,
+    bufs.index.buffer,
+  ];
+  if (bufs.uv) candidates.push(bufs.uv.buffer);
+  for (const buf of candidates) {
+    if (buf instanceof ArrayBuffer && !seen.has(buf)) {
+      seen.add(buf);
+      list.push(buf);
+    }
+  }
 }
 
 self.onmessage = (e: MessageEvent<WorkerGeometryRequest>) => {
   const { jobId, key, input } = e.data;
   const output = buildAllChunkGeometriesRaw(input);
+  const seen = new Set<ArrayBufferLike>();
   const transferables: Transferable[] = [];
-  collectTransferables(output.stdGeo, transferables);
-  collectTransferables(output.towerGeo, transferables);
-  collectTransferables(output.roadsGeo, transferables);
-  collectTransferables(output.waterGeo, transferables);
+  collectTransferables(output.stdGeo, seen, transferables);
+  collectTransferables(output.towerGeo, seen, transferables);
+  collectTransferables(output.roadsGeo, seen, transferables);
+  collectTransferables(output.waterGeo, seen, transferables);
 
   const response: WorkerGeometryResponse = { jobId, key, output };
   (self as unknown as { postMessage: (msg: unknown, transfer: Transferable[]) => void }).postMessage(

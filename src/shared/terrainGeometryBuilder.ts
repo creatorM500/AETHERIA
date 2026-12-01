@@ -1114,7 +1114,7 @@ function emitSubdividedWaterTriangle(
   p0: [number, number],
   p1: [number, number],
   p2: [number, number],
-  y: number,
+  yOrSampler: number | ((u: number, v: number) => number),
   depthSampler: (u: number, v: number) => number,
   chunkWidth: number,
   chunkDepth: number,
@@ -1136,28 +1136,32 @@ function emitSubdividedWaterTriangle(
     if (d01 > maxEdgeUV || d12 > maxEdgeUV || d20 > maxEdgeUV) {
       if (d01 >= d12 && d01 >= d20) {
         const m: [number, number] = [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
-        emitSubdividedWaterTriangle(builder, a, m, c, y, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
-        emitSubdividedWaterTriangle(builder, m, b, c, y, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
+        emitSubdividedWaterTriangle(builder, a, m, c, yOrSampler, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
+        emitSubdividedWaterTriangle(builder, m, b, c, yOrSampler, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
         return;
       }
       if (d12 >= d01 && d12 >= d20) {
         const m: [number, number] = [(b[0] + c[0]) * 0.5, (b[1] + c[1]) * 0.5];
-        emitSubdividedWaterTriangle(builder, a, b, m, y, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
-        emitSubdividedWaterTriangle(builder, a, m, c, y, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
+        emitSubdividedWaterTriangle(builder, a, b, m, yOrSampler, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
+        emitSubdividedWaterTriangle(builder, a, m, c, yOrSampler, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
         return;
       }
       const m: [number, number] = [(c[0] + a[0]) * 0.5, (c[1] + a[1]) * 0.5];
-      emitSubdividedWaterTriangle(builder, a, b, m, y, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
-      emitSubdividedWaterTriangle(builder, m, b, c, y, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
+      emitSubdividedWaterTriangle(builder, a, b, m, yOrSampler, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
+      emitSubdividedWaterTriangle(builder, m, b, c, yOrSampler, depthSampler, chunkWidth, chunkDepth, maxEdgeUV, depthLeft - 1);
       return;
     }
   }
+
+  const ya = typeof yOrSampler === 'function' ? yOrSampler(a[0], a[1]) : yOrSampler;
+  const yb = typeof yOrSampler === 'function' ? yOrSampler(b[0], b[1]) : yOrSampler;
+  const yc = typeof yOrSampler === 'function' ? yOrSampler(c[0], c[1]) : yOrSampler;
 
   builder.ensureVerts(3);
   builder.ensureIndices(3);
   const ia = builder.pushVertexFast(
     (a[0] - 0.5) * chunkWidth,
-    y,
+    ya,
     (a[1] - 0.5) * chunkDepth,
     0,
     1,
@@ -1170,7 +1174,7 @@ function emitSubdividedWaterTriangle(
   );
   const ib = builder.pushVertexFast(
     (b[0] - 0.5) * chunkWidth,
-    y,
+    yb,
     (b[1] - 0.5) * chunkDepth,
     0,
     1,
@@ -1183,7 +1187,7 @@ function emitSubdividedWaterTriangle(
   );
   const ic = builder.pushVertexFast(
     (c[0] - 0.5) * chunkWidth,
-    y,
+    yc,
     (c[1] - 0.5) * chunkDepth,
     0,
     1,
@@ -1232,8 +1236,24 @@ export function buildChunkWaterRaw(opts: {
   const oceanFeatures = waterFeatures.filter(
     (wf) => wf.isPolygon && wf.kind === 'ocean' && wf.rings.length > 0
   );
+  const hasInlandPolys = waterFeatures.some(
+    (wf) => wf.isPolygon && wf.kind !== 'ocean' && wf.rings.length > 0
+  );
   const hasOceanPolys = isCoastalTile && oceanFeatures.length > 0;
-  const hasCoastalDem = isCoastalTile && minElevationM <= cellWaterThresholdM && rows >= 2 && cols >= 2;
+  let seaLevelCells = 0;
+  if (isCoastalTile && !hasOceanPolys && minElevationM <= cellWaterThresholdM) {
+    for (let i = 0; i < elevationsM.length; i++) {
+      if ((elevationsM[i] ?? 0) <= cellWaterThresholdM) seaLevelCells += 1;
+    }
+  }
+  const minSeaCellsRequired = hasInlandPolys ? Math.max(4, Math.ceil(rows * cols * 0.015)) : 1;
+  const hasCoastalDem =
+    isCoastalTile &&
+    !hasOceanPolys &&
+    minElevationM <= cellWaterThresholdM &&
+    rows >= 2 &&
+    cols >= 2 &&
+    seaLevelCells >= minSeaCellsRequired;
   const hasCoastalSea = hasOceanPolys || hasCoastalDem;
 
   let landDist: Float32Array | null = null;
@@ -1392,13 +1412,62 @@ export function buildChunkWaterRaw(opts: {
     }
   }
 
-  // 2. Inland Lakes, Canals, Riverbanks & Waterway Ribbons (deduplicated against ocean polygons)
+  // 2. Inland Lakes, Canals, Riverbanks & Waterway Ribbons (DEM-coupled across dams/gradients + seam-aligned)
+  let channelFloorGrid: number[] | null = null;
+  const ensureChannelFloorGrid = (): number[] => {
+    if (channelFloorGrid) return channelFloorGrid;
+    const n = rows * cols;
+    const out = new Array<number>(n);
+    const median3 = (a: number, b: number, c: number) =>
+      a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
+    for (let r = 0; r < rows; r++) {
+      for (let c = 0; c < cols; c++) {
+        const idx = r * cols + c;
+        const self = elevationsM[idx] ?? baseElevationM;
+        const atTopBottom = r === 0 || r === rows - 1;
+        const atLeftRight = c === 0 || c === cols - 1;
+        if (atTopBottom && atLeftRight) {
+          // Exact shared corner value matches all 4 touching chunks bit-for-bit
+          out[idx] = self;
+        } else if (atTopBottom) {
+          const a = c > 0 ? (elevationsM[r * cols + (c - 1)] ?? self) : self;
+          const b = c < cols - 1 ? (elevationsM[r * cols + (c + 1)] ?? self) : self;
+          out[idx] = median3(a, self, b);
+        } else if (atLeftRight) {
+          const a = r > 0 ? (elevationsM[(r - 1) * cols + c] ?? self) : self;
+          const b = r < rows - 1 ? (elevationsM[(r + 1) * cols + c] ?? self) : self;
+          out[idx] = median3(a, self, b);
+        } else {
+          // 2nd-lowest of 3x3 neighborhood: flattens bridges & bank cliffs while resisting 1-pixel SRTM voids
+          let min1 = Infinity;
+          let min2 = Infinity;
+          for (let rr = r - 1; rr <= r + 1; rr++) {
+            for (let cc = c - 1; cc <= c + 1; cc++) {
+              const v = elevationsM[rr * cols + cc] ?? self;
+              if (v < min1) {
+                min2 = min1;
+                min1 = v;
+              } else if (v < min2) {
+                min2 = v;
+              }
+            }
+          }
+          out[idx] = Number.isFinite(min2) ? min2 : self;
+        }
+      }
+    }
+    channelFloorGrid = out;
+    return out;
+  };
+  const inlandLift = clamp(0.95 * metersToSceneY * verticalExaggeration, 0.042, 0.072);
+
   for (let i = 0; i < waterFeatures.length; i++) {
     const wf = waterFeatures[i];
     if (wf.isPolygon && wf.rings.length > 0) {
       if (wf.kind === 'ocean') continue;
 
       let minSample = Infinity;
+      let maxSample = -Infinity;
       let sumSample = 0;
       let cu = 0;
       let cv = 0;
@@ -1410,6 +1479,7 @@ export function buildChunkWaterRaw(opts: {
         cv += pv;
         const s = sampleElevationGrid(elevationsM, rows, cols, pu, pv);
         if (s < minSample) minSample = s;
+        if (s > maxSample) maxSample = s;
         sumSample += s;
       }
       const nPts = Math.max(1, outerPts.length);
@@ -1456,9 +1526,17 @@ export function buildChunkWaterRaw(opts: {
       }
       if (faces.length === 0) continue;
 
-      const clampedCandidate = Math.min(avgSample + 0.15, minSample + 1.2);
-      const waterElevM = isCoastalTile ? Math.max(0.05, clampedCandidate) : clampedCandidate;
-      const wy = (waterElevM - baseElevationM) * metersToSceneY * verticalExaggeration + 0.045;
+      const isFlatPond = wf.kind === 'lake' && maxSample - minSample <= 2.5;
+      const flatCandidate = Math.min(avgSample + 0.15, minSample + 1.2);
+      const flatWaterElevM = isCoastalTile ? Math.max(0.05, flatCandidate) : flatCandidate;
+      const flatWy = (flatWaterElevM - baseElevationM) * metersToSceneY * verticalExaggeration + 0.045;
+      const floorGrid = isFlatPond ? null : ensureChannelFloorGrid();
+      const yOrSampler: number | ((u: number, v: number) => number) = floorGrid
+        ? (u: number, v: number) => {
+            const elevM = sampleElevationGrid(floorGrid, rows, cols, clamp(u, 0, 1), clamp(v, 0, 1));
+            return (elevM - baseElevationM) * metersToSceneY * verticalExaggeration + inlandLift;
+          }
+        : flatWy;
       const depthVal = wf.kind === 'lake' ? 0.68 : 0.56;
 
       const flatUV: Array<[number, number]> = contour.map((p) => [p.x, -p.y]);
@@ -1477,12 +1555,12 @@ export function buildChunkWaterRaw(opts: {
             clipped[0],
             clipped[t],
             clipped[t + 1],
-            wy,
+            yOrSampler,
             () => depthVal,
             chunkWidth,
             chunkDepth,
-            0.25,
-            1
+            floorGrid ? 0.085 : 0.25,
+            floorGrid ? 3 : 1
           );
         }
       }

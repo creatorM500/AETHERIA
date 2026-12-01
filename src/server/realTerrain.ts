@@ -23,6 +23,7 @@ import type {
   TerrainWaterFeature,
   TerrainWaterKind,
 } from '../shared/types.ts';
+import { quantizeElevationsToDecimeter } from '../shared/terrainGridGeometry.ts';
 import { computePruneEvictionCount } from '../shared/memoryBudget.ts';
 
 interface CachedEntry<T> {
@@ -40,6 +41,15 @@ const demTileCache = new Map<string, CachedEntry<Float32Array>>();
 const mvtTileBundleCache = new Map<string, CachedEntry<ParsedVectorTileBundle>>();
 const payloadCache = new Map<string, CachedEntry<RealTerrainPayload>>();
 const chunkCache = new Map<string, CachedEntry<TerrainChunkPayload>>();
+const inflightDemFetches = new Map<string, Promise<Float32Array>>();
+const inflightMvtFetches = new Map<
+  string,
+  Promise<{
+    bundle: ParsedVectorTileBundle;
+    source: 'versatiles-osm' | 'openfreemap-osm' | 'none';
+  }>
+>();
+let inflightOfmTemplate: Promise<string> | null = null;
 let cachedPlanetDem: { width: number; height: number; heights01: number[] } | null = null;
 
 interface RawTileBuilding {
@@ -124,23 +134,31 @@ async function getOpenFreeMapTileTemplate(): Promise<string> {
   if (cachedOfmTemplate && cachedOfmTemplate.expiresAt > Date.now()) {
     return cachedOfmTemplate.template;
   }
-  const res = await fetch('https://tiles.openfreemap.org/planet', {
-    headers: { 'User-Agent': 'AetheriaGlobal/1.0' },
-    signal: AbortSignal.timeout(4500),
+  if (inflightOfmTemplate) {
+    return inflightOfmTemplate;
+  }
+  inflightOfmTemplate = (async () => {
+    const res = await fetch('https://tiles.openfreemap.org/planet', {
+      headers: { 'User-Agent': 'AetheriaGlobal/1.0' },
+      signal: AbortSignal.timeout(4500),
+    });
+    if (!res.ok) {
+      throw new Error(`OpenFreeMap tilejson HTTP ${res.status}`);
+    }
+    const json = (await res.json()) as { tiles?: string[] };
+    const tmpl = json.tiles?.[0];
+    if (!tmpl) {
+      throw new Error('OpenFreeMap tile template missing');
+    }
+    cachedOfmTemplate = {
+      template: tmpl,
+      expiresAt: Date.now() + 6 * 3600 * 1000,
+    };
+    return tmpl;
+  })().finally(() => {
+    inflightOfmTemplate = null;
   });
-  if (!res.ok) {
-    throw new Error(`OpenFreeMap tilejson HTTP ${res.status}`);
-  }
-  const json = (await res.json()) as { tiles?: string[] };
-  const tmpl = json.tiles?.[0];
-  if (!tmpl) {
-    throw new Error('OpenFreeMap tile template missing');
-  }
-  cachedOfmTemplate = {
-    template: tmpl,
-    expiresAt: Date.now() + 6 * 3600 * 1000,
-  };
-  return tmpl;
+  return inflightOfmTemplate;
 }
 
 /**
@@ -516,30 +534,40 @@ async function fetchTerrariumTileMeters(z: number, tx: number, ty: number): Prom
   const cached = getLru(demTileCache, key);
   if (cached) return cached;
 
-  const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${tx}/${ty}.png`;
-  const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
-  if (!res.ok) {
-    throw new Error(`Terrarium HTTP ${res.status}`);
-  }
-  const arrayBuf = await res.arrayBuffer();
-  const png = PNG.sync.read(Buffer.from(arrayBuf));
-  const out = new Float32Array(256 * 256);
-  const data = png.data;
-  const w = png.width;
-  const h = png.height;
+  const existing = inflightDemFetches.get(key);
+  if (existing) return existing;
 
-  for (let y = 0; y < 256; y++) {
-    const sy = Math.min(h - 1, y);
-    for (let x = 0; x < 256; x++) {
-      const sx = Math.min(w - 1, x);
-      const idx = (sy * w + sx) * 4;
-      out[y * 256 + x] = decodeTerrariumPixel(data[idx], data[idx + 1], data[idx + 2]);
+  const promise = (async () => {
+    const url = `https://s3.amazonaws.com/elevation-tiles-prod/terrarium/${z}/${tx}/${ty}.png`;
+    const res = await fetch(url, { signal: AbortSignal.timeout(5000) });
+    if (!res.ok) {
+      throw new Error(`Terrarium HTTP ${res.status}`);
     }
-  }
+    const arrayBuf = await res.arrayBuffer();
+    const png = PNG.sync.read(Buffer.from(arrayBuf));
+    const out = new Float32Array(256 * 256);
+    const data = png.data;
+    const w = png.width;
+    const h = png.height;
 
-  const clean = z >= 10 ? despikeDemTile256(out, false) : out;
-  setLru(demTileCache, key, clean, 30 * 60 * 1000, 72);
-  return clean;
+    for (let y = 0; y < 256; y++) {
+      const sy = Math.min(h - 1, y);
+      for (let x = 0; x < 256; x++) {
+        const sx = Math.min(w - 1, x);
+        const idx = (sy * w + sx) * 4;
+        out[y * 256 + x] = decodeTerrariumPixel(data[idx], data[idx + 1], data[idx + 2]);
+      }
+    }
+
+    const clean = z >= 10 ? despikeDemTile256(out, false) : out;
+    setLru(demTileCache, key, clean, 30 * 60 * 1000, 72);
+    return clean;
+  })().finally(() => {
+    inflightDemFetches.delete(key);
+  });
+
+  inflightDemFetches.set(key, promise);
+  return promise;
 }
 
 async function fetchVectorTileWithFallback(
@@ -558,67 +586,80 @@ async function fetchVectorTileWithFallback(
     return { bundle: cached, source: hasAny ? 'versatiles-osm' : 'none' };
   }
 
-  // Primary: VersaTiles OSM (contains buildings, roads, and water worldwide)
-  try {
-    const vtUrl = `https://tiles.versatiles.org/tiles/osm/${z}/${tx}/${ty}`;
-    const res = await fetch(vtUrl, {
-      headers: { 'User-Agent': 'AetheriaGlobal/1.0' },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (res.status === 204) {
-      const empty: ParsedVectorTileBundle = { buildings: [], roads: [], waterFeatures: [] };
-      setLru(mvtTileBundleCache, key, empty, 20 * 60 * 1000, 56);
-      return { bundle: empty, source: 'none' };
-    }
-    if (res.ok) {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      if (buf.length < 32) {
+  const existing = inflightMvtFetches.get(key);
+  if (existing) return existing;
+
+  const promise = (async (): Promise<{
+    bundle: ParsedVectorTileBundle;
+    source: 'versatiles-osm' | 'openfreemap-osm' | 'none';
+  }> => {
+    // Primary: VersaTiles OSM (contains buildings, roads, and water worldwide)
+    try {
+      const vtUrl = `https://tiles.versatiles.org/tiles/osm/${z}/${tx}/${ty}`;
+      const res = await fetch(vtUrl, {
+        headers: { 'User-Agent': 'AetheriaGlobal/1.0' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.status === 204) {
         const empty: ParsedVectorTileBundle = { buildings: [], roads: [], waterFeatures: [] };
         setLru(mvtTileBundleCache, key, empty, 20 * 60 * 1000, 56);
         return { bundle: empty, source: 'none' };
       }
-      const parsed = parseVectorTileBundle(buf, 'versatiles', key);
-      if (
-        parsed.buildings.length > 0 ||
-        parsed.roads.length > 0 ||
-        parsed.waterFeatures.length > 0
-      ) {
-        setLru(mvtTileBundleCache, key, parsed, 20 * 60 * 1000, 56);
-        return { bundle: parsed, source: 'versatiles-osm' };
+      if (res.ok) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        if (buf.length < 32) {
+          const empty: ParsedVectorTileBundle = { buildings: [], roads: [], waterFeatures: [] };
+          setLru(mvtTileBundleCache, key, empty, 20 * 60 * 1000, 56);
+          return { bundle: empty, source: 'none' };
+        }
+        const parsed = parseVectorTileBundle(buf, 'versatiles', key);
+        if (
+          parsed.buildings.length > 0 ||
+          parsed.roads.length > 0 ||
+          parsed.waterFeatures.length > 0
+        ) {
+          setLru(mvtTileBundleCache, key, parsed, 20 * 60 * 1000, 56);
+          return { bundle: parsed, source: 'versatiles-osm' };
+        }
+        setLru(mvtTileBundleCache, key, parsed, 15 * 60 * 1000, 56);
+        return { bundle: parsed, source: 'none' };
       }
-      setLru(mvtTileBundleCache, key, parsed, 15 * 60 * 1000, 56);
-      return { bundle: parsed, source: 'none' };
+    } catch {
+      // Fall through to OpenFreeMap
     }
-  } catch {
-    // Fall through to OpenFreeMap
-  }
 
-  // Fallback: OpenFreeMap Planet
-  try {
-    const template = await getOpenFreeMapTileTemplate();
-    const ofmUrl = template
-      .replace('{z}', String(z))
-      .replace('{x}', String(tx))
-      .replace('{y}', String(ty));
-    const res = await fetch(ofmUrl, {
-      headers: { 'User-Agent': 'AetheriaGlobal/1.0' },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (res.ok) {
-      const buf = new Uint8Array(await res.arrayBuffer());
-      const parsed = parseVectorTileBundle(buf, 'openfreemap', `ofm/${z}/${tx}/${ty}`);
-      setLru(mvtTileBundleCache, key, parsed, 20 * 60 * 1000, 56);
-      const hasAny =
-        parsed.buildings.length > 0 || parsed.roads.length > 0 || parsed.waterFeatures.length > 0;
-      return { bundle: parsed, source: hasAny ? 'openfreemap-osm' : 'none' };
+    // Fallback: OpenFreeMap Planet
+    try {
+      const template = await getOpenFreeMapTileTemplate();
+      const ofmUrl = template
+        .replace('{z}', String(z))
+        .replace('{x}', String(tx))
+        .replace('{y}', String(ty));
+      const res = await fetch(ofmUrl, {
+        headers: { 'User-Agent': 'AetheriaGlobal/1.0' },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (res.ok) {
+        const buf = new Uint8Array(await res.arrayBuffer());
+        const parsed = parseVectorTileBundle(buf, 'openfreemap', `ofm/${z}/${tx}/${ty}`);
+        setLru(mvtTileBundleCache, key, parsed, 20 * 60 * 1000, 56);
+        const hasAny =
+          parsed.buildings.length > 0 || parsed.roads.length > 0 || parsed.waterFeatures.length > 0;
+        return { bundle: parsed, source: hasAny ? 'openfreemap-osm' : 'none' };
+      }
+    } catch {
+      // Return empty cleanly
     }
-  } catch {
-    // Return empty cleanly
-  }
 
-  const empty: ParsedVectorTileBundle = { buildings: [], roads: [], waterFeatures: [] };
-  setLru(mvtTileBundleCache, key, empty, 10 * 60 * 1000, 56);
-  return { bundle: empty, source: 'none' };
+    const empty: ParsedVectorTileBundle = { buildings: [], roads: [], waterFeatures: [] };
+    setLru(mvtTileBundleCache, key, empty, 10 * 60 * 1000, 56);
+    return { bundle: empty, source: 'none' };
+  })().finally(() => {
+    inflightMvtFetches.delete(key);
+  });
+
+  inflightMvtFetches.set(key, promise);
+  return promise;
 }
 
 
@@ -898,6 +939,8 @@ export async function getTerrainChunkForTile(opts: {
     );
   }
 
+  elevationsM = quantizeElevationsToDecimeter(elevationsM);
+
   let minElevationM = Infinity;
   let maxElevationM = -Infinity;
   for (let i = 0; i < elevationsM.length; i++) {
@@ -928,8 +971,8 @@ export async function getTerrainChunkForTile(opts: {
     rows: gridSize,
     cols: gridSize,
     elevationsM,
-    minElevationM: Number.isFinite(minElevationM) ? minElevationM : 0,
-    maxElevationM: Number.isFinite(maxElevationM) ? maxElevationM : 0,
+    minElevationM: Number.isFinite(minElevationM) ? Number(minElevationM.toFixed(1)) : 0,
+    maxElevationM: Number.isFinite(maxElevationM) ? Number(maxElevationM.toFixed(1)) : 0,
     buildings,
     roads: keepBuildingsAndRoads ? vRes.bundle.roads : [],
     waterFeatures: vRes.bundle.waterFeatures,
@@ -937,7 +980,7 @@ export async function getTerrainChunkForTile(opts: {
     buildingsSource: keepBuildingsAndRoads ? vRes.source : 'none',
   };
 
-  setLru(chunkCache, cacheKey, payload, 25 * 60 * 1000, 48);
+  setLru(chunkCache, cacheKey, payload, 12 * 60 * 1000, 24);
   return payload;
 }
 

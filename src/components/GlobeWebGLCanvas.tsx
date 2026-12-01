@@ -1000,7 +1000,7 @@ export function GlobeWebGLCanvas({
         if (propsRef.current.viewportMode !== 'sector3d') {
           terrainStream?.trimMemory(true);
         } else {
-          terrainStream?.pruneTerrainCaches(56, true);
+          terrainStream?.pruneTerrainCaches(forceAggressive || estMb >= 455 ? 62 : 74, true);
         }
       } else {
         trimTileCanvasCaches(0);
@@ -1008,7 +1008,7 @@ export function GlobeWebGLCanvas({
         if (propsRef.current.viewportMode !== 'sector3d') {
           terrainStream?.trimMemory(false);
         } else {
-          terrainStream?.pruneTerrainCaches(76, false);
+          terrainStream?.pruneTerrainCaches(74, false);
         }
       }
     };
@@ -1526,7 +1526,7 @@ export function GlobeWebGLCanvas({
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (propsRef.current.viewportMode !== 'sector3d' || !terrainStream) return;
+      if (e.buttons !== 0 || propsRef.current.viewportMode !== 'sector3d' || !terrainStream) return;
       const now = performance.now();
       if (now - lastCursorCoordMs < 110) return;
       lastCursorCoordMs = now;
@@ -1794,6 +1794,8 @@ export function GlobeWebGLCanvas({
     let smoothedFrameMs = 16.6;
     let lastQualityEvalMs = startTime;
     let lastSolarSyncMs = startTime;
+    let lastPanFocusX = Number.NaN;
+    let lastPanFocusZ = Number.NaN;
     const memoryPruneTimerId = window.setInterval(() => {
       if (!disposed && !loopPaused && !isContextLost) {
         runClientMemoryPruner(false);
@@ -1972,7 +1974,15 @@ export function GlobeWebGLCanvas({
           terrainStream.stepFrame();
           if (now - lastPanStreamMs > 320) {
             lastPanStreamMs = now;
-            terrainStream.updateFocusWorldXZ(controls.target.x, controls.target.z);
+            if (
+              !Number.isFinite(lastPanFocusX) ||
+              Math.abs(controls.target.x - lastPanFocusX) > 0.35 ||
+              Math.abs(controls.target.z - lastPanFocusZ) > 0.35
+            ) {
+              lastPanFocusX = controls.target.x;
+              lastPanFocusZ = controls.target.z;
+              terrainStream.updateFocusWorldXZ(controls.target.x, controls.target.z);
+            }
           }
           const ty = terrainStream.sampleHeightAtWorldXZ(controls.target.x, controls.target.z);
           godsEyeUniforms.focusPoint.value.set(controls.target.x, ty, controls.target.z);
@@ -2053,10 +2063,12 @@ export function GlobeWebGLCanvas({
         }
       }
 
-      for (let i = 0; i < animatedBeacons.length; i++) {
-        const b = animatedBeacons[i];
-        const s = b.baseScale * (1 + 0.25 * Math.sin(elapsed * 3.2 + b.phase));
-        b.mesh.scale.set(s, 1, s);
+      if (propsRef.current.viewportMode === 'globe') {
+        for (let i = 0; i < animatedBeacons.length; i++) {
+          const b = animatedBeacons[i];
+          const s = b.baseScale * (1 + 0.25 * Math.sin(elapsed * 3.2 + b.phase));
+          b.mesh.scale.set(s, 1, s);
+        }
       }
 
       controls.update();

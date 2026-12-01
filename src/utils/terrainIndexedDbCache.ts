@@ -3,7 +3,8 @@ import type { TerrainChunkPayload } from '../shared/types.ts';
 const DB_NAME = 'aetheria-terrain-cache-v1';
 const STORE_NAME = 'terrain_chunks';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
-const MAX_CACHED_CHUNKS = 180;
+const MAX_CACHED_CHUNKS = 120;
+const PRUNE_EVERY_N_WRITES = 12;
 
 interface StoredChunkRecord {
   key: string;
@@ -14,6 +15,8 @@ interface StoredChunkRecord {
 
 let dbPromise: Promise<IDBDatabase | null> | null = null;
 const TOUCH_INTERVAL_MS = 5 * 60 * 1000;
+let writesSincePrune = 0;
+let lastPruneMs = 0;
 
 function openTerrainDb(): Promise<IDBDatabase | null> {
   if (typeof indexedDB === 'undefined') return Promise.resolve(null);
@@ -119,22 +122,27 @@ export async function putPersistedTerrainChunk(
     };
     store.put(record);
 
-    const countReq = store.count();
-    countReq.onsuccess = () => {
-      const excess = countReq.result - MAX_CACHED_CHUNKS;
-      if (excess <= 0) return;
-      const idx = store.index('lastAccessedAt');
-      let deleted = 0;
-      const cursorReq = idx.openCursor();
-      cursorReq.onsuccess = () => {
-        const cursor = cursorReq.result;
-        if (cursor && deleted < excess) {
-          cursor.delete();
-          deleted += 1;
-          cursor.continue();
-        }
+    writesSincePrune += 1;
+    if (writesSincePrune >= PRUNE_EVERY_N_WRITES || now - lastPruneMs > 8000) {
+      writesSincePrune = 0;
+      lastPruneMs = now;
+      const countReq = store.count();
+      countReq.onsuccess = () => {
+        const excess = countReq.result - MAX_CACHED_CHUNKS;
+        if (excess <= 0) return;
+        const idx = store.index('lastAccessedAt');
+        let deleted = 0;
+        const cursorReq = idx.openCursor();
+        cursorReq.onsuccess = () => {
+          const cursor = cursorReq.result;
+          if (cursor && deleted < excess) {
+            cursor.delete();
+            deleted += 1;
+            cursor.continue();
+          }
+        };
       };
-    };
+    }
   } catch {
     dbPromise = null;
   }

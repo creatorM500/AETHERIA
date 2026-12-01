@@ -1,9 +1,9 @@
 import 'dotenv/config';
 import express from 'express';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { decodeEncodedPolyline } from './src/shared/geo.ts';
 import {
   computeLocalPredictiveRoute,
@@ -54,10 +54,11 @@ function getMapsApiKey(): string {
   ).trim();
 }
 
-function getGeminiClient(): GoogleGenAI | null {
+async function createGeminiClientIfConfigured() {
   const apiKey = (process.env.GEMINI_API_KEY || '').trim();
   if (!apiKey) return null;
-  return new GoogleGenAI({
+  const { GoogleGenAI, ThinkingLevel } = await import('@google/genai');
+  const ai = new GoogleGenAI({
     apiKey,
     httpOptions: {
       headers: {
@@ -65,6 +66,7 @@ function getGeminiClient(): GoogleGenAI | null {
       },
     },
   });
+  return { ai, ThinkingLevel };
 }
 
 const CURATED_PLACES = [
@@ -194,6 +196,7 @@ async function startServer() {
     try {
       const cat = String(req.query.category ?? 'all') as EventCategory | 'all';
       const feed = await getWorldFeed(cat);
+      res.setHeader('Cache-Control', 'public, max-age=20, stale-while-revalidate=60');
       res.json(feed);
     } catch (error) {
       console.error('Error fetching world feed:', error);
@@ -204,6 +207,7 @@ async function startServer() {
   app.get('/api/earthquakes/24h', async (_req, res) => {
     try {
       const heatmap = await getEarthquakesLast24h();
+      res.setHeader('Cache-Control', 'public, max-age=30, stale-while-revalidate=90');
       res.json(heatmap);
     } catch (error) {
       console.error('Error fetching 24h earthquakes:', error);
@@ -214,6 +218,7 @@ async function startServer() {
   app.get('/api/wind/global', async (_req, res) => {
     try {
       const wind = await getGlobalWindField();
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=180');
       res.json(wind);
     } catch (error) {
       console.error('Error fetching global wind field:', error);
@@ -224,6 +229,7 @@ async function startServer() {
   app.get('/api/weather/radar', async (_req, res) => {
     try {
       const radar = await getGlobalWeatherRadar();
+      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=180');
       res.json(radar);
     } catch (error) {
       console.error('Error fetching weather radar:', error);
@@ -909,9 +915,9 @@ async function startServer() {
 
     try {
       const feed = await getWorldFeed('all');
-      const ai = getGeminiClient();
+      const gemini = await createGeminiClientIfConfigured();
 
-      if (!ai) {
+      if (!gemini) {
         res.json({
           analysis: buildLocalGeospatialBrief(prompt, feed),
           model: 'motor-tactico-local',
@@ -930,11 +936,11 @@ async function startServer() {
           ships: feed.events.filter((e) => e.category === 'ship').slice(0, 8),
         };
 
-        const response = await ai.models.generateContent({
+        const response = await gemini.ai.models.generateContent({
           model: 'gemini-4-hydrogen',
           contents: `Consulta del operador: ${prompt}\n\nTelemetría global en tiempo real (JSON):\n${JSON.stringify(compactContext)}`,
           config: {
-            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            thinkingConfig: { thinkingLevel: gemini.ThinkingLevel.LOW },
             systemInstruction:
               'Eres un analista geoespacial y de movilidad global en español. Responde de forma concisa, táctica y útil usando exclusivamente los datos de telemetría en tiempo real proporcionados. Incluye coordenadas aproximadas, impacto en rutas aéreas/marítimas/terrestres y recomendaciones accionables en máximo 4 viñetas claras.',
           },
@@ -993,26 +999,52 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== 'production') {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: {
-        middlewareMode: true,
-        hmr: process.env.DISABLE_HMR !== 'true',
-      },
-      appType: 'spa',
+    const viteReadyPromise = (async () => {
+      const { createServer: createViteServer } = await import('vite');
+      return createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === 'true' ? false : { server: httpServer },
+        },
+        appType: 'spa',
+      });
+    })();
+
+    app.use((req, res, next) => {
+      viteReadyPromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
     });
-    app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(__dirname, 'dist');
-    app.use(express.static(distDir));
+    app.use(
+      express.static(distDir, {
+        maxAge: '7d',
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          }
+        },
+      })
+    );
     app.get('*', (_req, res) => {
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Aetheria Global server listening on http://0.0.0.0:${PORT}`);
+  await new Promise<void>((resolve, reject) => {
+    httpServer.once('error', reject);
+    httpServer.listen(PORT, '0.0.0.0', () => {
+      httpServer.off('error', reject);
+      console.log(`Aetheria Global server listening on http://0.0.0.0:${PORT}`);
+      resolve();
+    });
   });
 }
 

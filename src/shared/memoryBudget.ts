@@ -253,3 +253,28 @@ export function planTerrainChunkEviction(
   return { stripVectorMeshKeys, evictKeys };
 }
 
+/**
+ * Selects oldest regional globe texture keys to evict toward `maxKeep` while
+ * strictly preserving any texture currently bound to a mounted mesh or desired spec.
+ * Prevents live WebGL textures/canvases from being disposed mid-render (which causes black tiles).
+ */
+export function planRegionalTextureEviction(
+  lruKeys: ReadonlyArray<string>,
+  protectedKeys: ReadonlySet<string>,
+  maxKeep: number
+): string[] {
+  const safeKeep = Math.max(0, Math.floor(maxKeep));
+  if (lruKeys.length <= safeKeep) return [];
+
+  let remaining = lruKeys.length;
+  const evictKeys: string[] = [];
+  for (const key of lruKeys) {
+    if (remaining <= safeKeep) break;
+    if (protectedKeys.has(key)) continue;
+    evictKeys.push(key);
+    remaining -= 1;
+  }
+  return evictKeys;
+}
+
+

@@ -503,3 +503,126 @@ test('buildChunkWaterRaw clips buffered MVT ocean harbor polygons strictly insid
     assert.ok(z >= -24.0001 && z <= 24.0001, `z=${z} out of chunk bounds`);
   }
 });
+
+test('buildChunkWaterRaw keeps reservoir/river polygons above terrain across dams and matches adjacent chunk boundaries', () => {
+  // 5x5 DEM stepping down from 91m upstream reservoir (west u=0..0.5) to 54m downstream (east u=1)
+  const elevWest = [
+    91, 91, 91, 54, 54,
+    91, 91, 91, 54, 54,
+    91, 91, 91, 54, 54,
+    91, 91, 91, 54, 54,
+    91, 91, 91, 54, 54,
+  ];
+  const elevEast = [
+    54, 54, 52, 52, 50,
+    54, 54, 52, 52, 50,
+    54, 54, 52, 52, 50,
+    54, 54, 52, 52, 50,
+    54, 54, 52, 52, 50,
+  ];
+  const scaleY = 48 / 2400;
+  const exag = 1.5;
+
+  const waterWest = buildChunkWaterRaw({
+    waterFeatures: [
+      {
+        id: 'dam-river-w',
+        kind: 'river',
+        isPolygon: true,
+        rings: [[[0.0, 0.2], [1.0, 0.2], [1.0, 0.8], [0.0, 0.8]]],
+      },
+    ],
+    elevationsM: elevWest,
+    rows: 5,
+    cols: 5,
+    minElevationM: 54,
+    baseElevationM: 0,
+    metersToSceneY: scaleY,
+    chunkWidth: 48,
+    chunkDepth: 48,
+    verticalExaggeration: exag,
+    isCoastalTile: true,
+  });
+
+  const waterEast = buildChunkWaterRaw({
+    waterFeatures: [
+      {
+        id: 'dam-river-e',
+        kind: 'river',
+        isPolygon: true,
+        rings: [[[0.0, 0.2], [1.0, 0.2], [1.0, 0.8], [0.0, 0.8]]],
+      },
+    ],
+    elevationsM: elevEast,
+    rows: 5,
+    cols: 5,
+    minElevationM: 50,
+    baseElevationM: 0,
+    metersToSceneY: scaleY,
+    chunkWidth: 48,
+    chunkDepth: 48,
+    verticalExaggeration: exag,
+    isCoastalTile: true,
+  });
+
+  assertValidRawBuffers(waterWest, 'damRiverWest');
+  assertValidRawBuffers(waterEast, 'damRiverEast');
+
+  // Upstream reservoir vertices at u<=0.25 must sit ABOVE 91m (not submerged at 54m!)
+  let upstreamY = -Infinity;
+  let westSeamY: number | null = null;
+  for (let i = 0; i < waterWest!.vertexCount; i++) {
+    const x = waterWest!.pos[i * 3];
+    const y = waterWest!.pos[i * 3 + 1];
+    if (x < -12) upstreamY = Math.max(upstreamY, y);
+    if (Math.abs(x - 24) < 0.01) westSeamY = y;
+  }
+  const expected91Y = 91 * scaleY * exag;
+  assert.ok(upstreamY > expected91Y, `Upstream water y=${upstreamY} submerged below 91m (${expected91Y})`);
+
+  let eastSeamY: number | null = null;
+  for (let i = 0; i < waterEast!.vertexCount; i++) {
+    const x = waterEast!.pos[i * 3];
+    const y = waterEast!.pos[i * 3 + 1];
+    if (Math.abs(x + 24) < 0.01) eastSeamY = y;
+  }
+  assert.ok(westSeamY !== null && eastSeamY !== null);
+  assert.ok(Math.abs(westSeamY! - eastSeamY!) < 1e-4, `Seam mismatch ${westSeamY} vs ${eastSeamY}`);
+});
+
+test('buildChunkWaterRaw ignores isolated 1-pixel DEM void dip in inland river tiles', () => {
+  // 20x20 inland river tile (~6m) with 1 isolated noisy DEM pixel at -5m
+  const rows = 20;
+  const cols = 20;
+  const elev = new Array<number>(rows * cols).fill(6.0);
+  elev[10 * cols + 10] = -5.0;
+
+  const river = buildChunkWaterRaw({
+    waterFeatures: [
+      {
+        id: 'orinoco-poly',
+        kind: 'river',
+        isPolygon: true,
+        rings: [[[0.1, 0.1], [0.4, 0.1], [0.4, 0.4], [0.1, 0.4]]],
+      },
+    ],
+    elevationsM: elev,
+    rows,
+    cols,
+    minElevationM: -5.0,
+    baseElevationM: -5.0,
+    metersToSceneY: 48 / 2400,
+    chunkWidth: 48,
+    chunkDepth: 48,
+    verticalExaggeration: 1.5,
+    isCoastalTile: true,
+  });
+
+  assertValidRawBuffers(river, 'inlandRiverWithVoid');
+  // Every water vertex must stay near 6m (+lift), NOT 0m coastal sea fallback
+  for (let i = 0; i < river!.vertexCount; i++) {
+    const y = river!.pos[i * 3 + 1];
+    assert.ok(y > (6 - -5) * (48 / 2400) * 1.5, `Water vertex dropped to sea level y=${y}`);
+  }
+});
+

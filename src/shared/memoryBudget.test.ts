@@ -8,6 +8,7 @@ import {
   evaluateMemoryBudget,
   getCoveringTier2Key,
   HARD_MEMORY_CEILING_MB,
+  planRegionalTextureEviction,
   planTerrainChunkEviction,
   selectLruEvictionKeys,
   SERVER_HARD_PRUNE_MB,
@@ -157,4 +158,27 @@ test('planTerrainChunkEviction never evicts active Tier-2 horizon tiles or uncov
   assert.ok(!criticalPlan.evictKeys.includes('14/5020/7364'));
   assert.deepEqual(criticalPlan.stripVectorMeshKeys, ['14/5020/7364', '14/5019/7363']);
 });
+
+test('planRegionalTextureEviction never evicts active or desired globe tile textures', () => {
+  const lruKeys = [
+    'satellite/4/12/6',
+    'satellite/4/12/7',
+    'satellite/5/24/12',
+    'satellite/5/24/13',
+    'satellite/5/25/12',
+    'satellite/4/13/6',
+  ];
+  const protectedKeys = new Set(['satellite/4/12/6', 'satellite/4/12/7', 'satellite/4/13/6']);
+
+  const victims = planRegionalTextureEviction(lruKeys, protectedKeys, 4);
+  assert.deepEqual(victims, ['satellite/5/24/12', 'satellite/5/24/13']);
+  assert.ok(!victims.includes('satellite/4/12/6'));
+  assert.ok(!victims.includes('satellite/4/12/7'));
+  assert.ok(!victims.includes('satellite/4/13/6'));
+
+  // Even with maxKeep=0, protected active textures remain untouched
+  const evictAllInactive = planRegionalTextureEviction(lruKeys, protectedKeys, 0);
+  assert.deepEqual(evictAllInactive, ['satellite/5/24/12', 'satellite/5/24/13', 'satellite/5/25/12']);
+});
+
 

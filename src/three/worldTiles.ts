@@ -7,7 +7,10 @@ import {
   tileYToLat,
 } from '../shared/geo.ts';
 import type { GlobeTextureMode } from '../shared/types.ts';
-import { computePruneEvictionCount } from '../shared/memoryBudget.ts';
+import {
+  computePruneEvictionCount,
+  planRegionalTextureEviction,
+} from '../shared/memoryBudget.ts';
 import { applyRegionalTileTerminatorShader, type GlobeSolarUniforms } from './shaders.ts';
 
 function getTileUrl(mode: GlobeTextureMode, z: number, x: number, y: number): string {
@@ -52,6 +55,10 @@ function loadCorsImage(url: string, timeoutMs = 12_000): Promise<HTMLImageElemen
       if (settled) return;
       settled = true;
       cleanup();
+      if (img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+        reject(new Error(`Tile decoded empty: ${url}`));
+        return;
+      }
       resolve(img);
     };
     img.onerror = () => {
@@ -652,9 +659,11 @@ interface DesiredTileSpec {
   segs: number;
   renderOrder: number;
   priority: number;
+  attempts?: number;
 }
 
 const MAX_CONCURRENT_TILE_LOADS = 20;
+const MAX_REGIONAL_TEXTURE_CACHE = 72;
 
 /**
  * Manages live two-layer spherical regional tile patches (backdrop + ultra-deep street detail z=5..19)
@@ -665,6 +674,7 @@ export class GlobeRegionalTileManager {
   private textureCache = new Map<string, THREE.Texture>();
   private rawParentCache = new Map<string, HTMLImageElement>();
   private loadingKeys = new Set<string>();
+  private retryTimers = new Set<number>();
   private pendingQueue: DesiredTileSpec[] = [];
   private queuedKeys = new Set<string>();
   private prefetchedKeys = new Set<string>();
@@ -692,10 +702,18 @@ export class GlobeRegionalTileManager {
     this.solarUniforms = solarUniforms;
   }
 
+  private clearRetryTimers() {
+    for (const timer of this.retryTimers) {
+      window.clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+  }
+
   public setMode(mode: GlobeTextureMode) {
     if (this.activeMode === mode) return;
     this.activeMode = mode;
     this.modeEpoch += 1;
+    this.clearRetryTimers();
     this.clearAllMeshes();
     for (const tex of this.textureCache.values()) {
       disposeTextureAndCanvas(tex);
@@ -758,19 +776,34 @@ export class GlobeRegionalTileManager {
     this.pumpQueue();
   }
 
-  private disposeMesh(mesh: THREE.Mesh) {
+  private disposeMesh(mesh: THREE.Mesh, key?: string) {
     mesh.geometry.dispose();
-    if (Array.isArray(mesh.material)) {
-      mesh.material.forEach((m) => m.dispose());
-    } else {
-      mesh.material.dispose();
+    const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+    for (const m of mats) {
+      if ('map' in m && m.map instanceof THREE.Texture) {
+        const mappedTex = m.map;
+        const ownedInCache = key ? this.textureCache.get(key) === mappedTex : false;
+        if (!ownedInCache) {
+          let referencedElsewhere = false;
+          for (const cached of this.textureCache.values()) {
+            if (cached === mappedTex) {
+              referencedElsewhere = true;
+              break;
+            }
+          }
+          if (!referencedElsewhere) {
+            disposeTextureAndCanvas(mappedTex);
+          }
+        }
+      }
+      m.dispose();
     }
     this.group.remove(mesh);
   }
 
   private clearAllMeshes() {
-    for (const mesh of this.activeMeshes.values()) {
-      this.disposeMesh(mesh);
+    for (const [key, mesh] of this.activeMeshes.entries()) {
+      this.disposeMesh(mesh, key);
     }
     this.activeMeshes.clear();
   }
@@ -876,10 +909,17 @@ export class GlobeRegionalTileManager {
     for (const [key, mesh] of this.activeMeshes.entries()) {
       if (!nextDesired.has(key)) {
         if (hasCenterReady) {
-          this.disposeMesh(mesh);
+          this.disposeMesh(mesh, key);
           this.activeMeshes.delete(key);
         } else {
           mesh.renderOrder = 0;
+        }
+      } else {
+        // Keep active visible tiles fresh in LRU so they are never evicted prematurely
+        const activeTex = this.textureCache.get(key);
+        if (activeTex) {
+          this.textureCache.delete(key);
+          this.textureCache.set(key, activeTex);
         }
       }
     }
@@ -932,7 +972,7 @@ export class GlobeRegionalTileManager {
 
     for (const [key, mesh] of this.activeMeshes.entries()) {
       if (!this.desiredSpecs.has(key)) {
-        this.disposeMesh(mesh);
+        this.disposeMesh(mesh, key);
         this.activeMeshes.delete(key);
       }
     }
@@ -1038,12 +1078,8 @@ export class GlobeRegionalTileManager {
       tex.anisotropy = this.maxAnisotropy;
       tex.needsUpdate = true;
 
-      if (this.textureCache.size >= 64) {
-        const oldestKey = this.textureCache.keys().next().value;
-        if (oldestKey) {
-          disposeTextureAndCanvas(this.textureCache.get(oldestKey));
-          this.textureCache.delete(oldestKey);
-        }
+      if (this.textureCache.size >= MAX_REGIONAL_TEXTURE_CACHE) {
+        this.evictUnusedTextures(MAX_REGIONAL_TEXTURE_CACHE - 1);
       }
 
       this.textureCache.set(spec.key, tex);
@@ -1058,11 +1094,51 @@ export class GlobeRegionalTileManager {
     } catch {
       if (epoch === this.modeEpoch) {
         this.loadingKeys.delete(spec.key);
+        this.scheduleTileRetry(spec, epoch);
       }
     } finally {
       if (epoch === this.modeEpoch) {
         this.pumpQueue();
       }
+    }
+  }
+
+  private scheduleTileRetry(spec: DesiredTileSpec, epoch: number) {
+    const attempts = (spec.attempts ?? 0) + 1;
+    if (attempts > 2 || !this.desiredSpecs.has(spec.key)) return;
+    const timer = window.setTimeout(() => {
+      this.retryTimers.delete(timer);
+      if (
+        epoch !== this.modeEpoch ||
+        !this.desiredSpecs.has(spec.key) ||
+        this.activeMeshes.has(spec.key) ||
+        this.loadingKeys.has(spec.key) ||
+        this.queuedKeys.has(spec.key)
+      ) {
+        return;
+      }
+      this.pendingQueue.push({ ...spec, attempts });
+      this.pendingQueue.sort((a, b) => a.priority - b.priority);
+      this.queuedKeys.add(spec.key);
+      this.pumpQueue();
+    }, 650 * attempts);
+    this.retryTimers.add(timer);
+  }
+
+  private evictUnusedTextures(keepCount: number) {
+    if (this.textureCache.size <= keepCount) return;
+    const protectedKeys = new Set<string>();
+    for (const k of this.activeMeshes.keys()) protectedKeys.add(k);
+    for (const k of this.desiredSpecs.keys()) protectedKeys.add(k);
+
+    const victims = planRegionalTextureEviction(
+      Array.from(this.textureCache.keys()),
+      protectedKeys,
+      keepCount
+    );
+    for (const victimKey of victims) {
+      disposeTextureAndCanvas(this.textureCache.get(victimKey));
+      this.textureCache.delete(victimKey);
     }
   }
 
@@ -1113,17 +1189,12 @@ export class GlobeRegionalTileManager {
   public pruneCache(keepCount: number) {
     const safeKeep = Math.max(0, Math.floor(keepCount));
     this.rawParentCache.clear();
-    if (this.textureCache.size <= safeKeep) return;
-    for (const [key, tex] of Array.from(this.textureCache.entries())) {
-      if (this.textureCache.size <= safeKeep) break;
-      if (this.activeMeshes.has(key) || this.desiredSpecs.has(key)) continue;
-      disposeTextureAndCanvas(tex);
-      this.textureCache.delete(key);
-    }
+    this.evictUnusedTextures(safeKeep);
   }
 
   public dispose() {
     this.modeEpoch += 1;
+    this.clearRetryTimers();
     this.clearAllMeshes();
     for (const tex of this.textureCache.values()) {
       disposeTextureAndCanvas(tex);

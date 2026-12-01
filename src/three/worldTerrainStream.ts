@@ -21,6 +21,10 @@ import type {
   TerrainRoadPolyline,
 } from '../shared/types.ts';
 import { buildAllChunkGeometriesRaw } from '../shared/terrainGeometryBuilder.ts';
+import {
+  buildTerrainSurfaceBuffers,
+  updateTerrainSurfaceHeights,
+} from '../shared/terrainGridGeometry.ts';
 import { findNearestRoadInNormalizedTile } from '../shared/trafficCamera.ts';
 import { rawBuffersToThreeGeometry } from './fastBuildingExtruder.ts';
 import {
@@ -41,7 +45,7 @@ import {
   putPersistedTerrainChunk,
 } from '../utils/terrainIndexedDbCache.ts';
 
-import { planTerrainChunkEviction } from '../shared/memoryBudget.ts';
+import { getCoveringTier2Key, planTerrainChunkEviction } from '../shared/memoryBudget.ts';
 
 const UNIT_TILE_WIDTH = 48; // 1 z=14 tile = 48 scene units (~2.4 km)
 const Z14_COUNT = 16384; // 2^14
@@ -50,6 +54,7 @@ const MAX_CONCURRENT_CHUNK_FETCHES = 6;
 const MAX_PAYLOAD_CACHE = 8;
 const MAX_GPU_CHUNKS = 88; // Fits all 74 active tiles (49 Tier-1 + 25 Tier-2) + panning hysteresis under <500MB budget
 const _rayTestSphere = new THREE.Sphere();
+const _rayTargets: THREE.Object3D[] = [];
 
 interface ActiveTerrainChunk {
   key: string;
@@ -110,9 +115,9 @@ interface PendingChunkAttach {
 }
 
 /**
- * Builds a terrain PlaneGeometry with flush surface vertices + downward vertical skirt
- * along the 4 outer edges so adjacent LOD tiers (z=14 <-> z=12) seal 100% without
- * distorting surface normals or creating dotted seam artifacts.
+ * Builds a terrain BufferGeometry directly from TypedArrays (zero throwaway PlaneGeometry
+ * or JS number[] copies) with flush surface vertices + downward vertical skirt along
+ * the 4 outer edges so adjacent LOD tiers (z=14 <-> z=12) seal 100% cleanly.
  */
 function buildTerrainTileGeometry(
   payload: TerrainChunkPayload,
@@ -124,111 +129,24 @@ function buildTerrainTileGeometry(
   skirtDepth: number
 ): THREE.BufferGeometry {
   const { rows, cols, elevationsM } = payload;
-  const segX = cols - 1;
-  const segY = rows - 1;
-  const baseGeo = new THREE.PlaneGeometry(width, depth, segX, segY);
-  baseGeo.rotateX(-Math.PI / 2);
-
-  const basePos = baseGeo.attributes.position as THREE.BufferAttribute;
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const idx = r * cols + c;
-      const elev = elevationsM[idx] ?? baseElevM;
-      const y = (elev - baseElevM) * metersToSceneY * exaggeration;
-      basePos.setY(idx, y);
-    }
-  }
-  basePos.needsUpdate = true;
-  baseGeo.computeVertexNormals();
-
-  if (skirtDepth <= 0) {
-    baseGeo.computeBoundingSphere();
-    return baseGeo;
-  }
-
-  const baseNorm = baseGeo.attributes.normal as THREE.BufferAttribute;
-  const baseUv = baseGeo.attributes.uv as THREE.BufferAttribute;
-  const baseIndex = baseGeo.getIndex()!;
-
-  const perimCount = 2 * cols + 2 * rows;
-  const skirtVerts = perimCount * 2;
-  const totalVerts = basePos.count + skirtVerts;
-
-  const posArr = new Float32Array(totalVerts * 3);
-  const normArr = new Float32Array(totalVerts * 3);
-  const uvArr = new Float32Array(totalVerts * 2);
-
-  posArr.set(basePos.array as Float32Array);
-  normArr.set(baseNorm.array as Float32Array);
-  uvArr.set(baseUv.array as Float32Array);
-
-  const indices: number[] = Array.from(baseIndex.array);
-  let vCursor = basePos.count;
-
-  const addSkirtEdge = (edgeIndices: number[], nx: number, nz: number) => {
-    const startV = vCursor;
-    for (let i = 0; i < edgeIndices.length; i++) {
-      const vi = edgeIndices[i];
-      const x = posArr[vi * 3];
-      const y = posArr[vi * 3 + 1];
-      const z = posArr[vi * 3 + 2];
-      const u = uvArr[vi * 2];
-      const v = uvArr[vi * 2 + 1];
-
-      posArr[vCursor * 3] = x;
-      posArr[vCursor * 3 + 1] = y;
-      posArr[vCursor * 3 + 2] = z;
-      normArr[vCursor * 3] = nx;
-      normArr[vCursor * 3 + 1] = 0;
-      normArr[vCursor * 3 + 2] = nz;
-      uvArr[vCursor * 2] = u;
-      uvArr[vCursor * 2 + 1] = v;
-      vCursor++;
-
-      posArr[vCursor * 3] = x;
-      posArr[vCursor * 3 + 1] = y - skirtDepth;
-      posArr[vCursor * 3 + 2] = z;
-      normArr[vCursor * 3] = nx;
-      normArr[vCursor * 3 + 1] = 0;
-      normArr[vCursor * 3 + 2] = nz;
-      uvArr[vCursor * 2] = u;
-      uvArr[vCursor * 2 + 1] = v;
-      vCursor++;
-    }
-    for (let i = 0; i < edgeIndices.length - 1; i++) {
-      const t0 = startV + i * 2;
-      const b0 = t0 + 1;
-      const t1 = t0 + 2;
-      const b1 = t0 + 3;
-      // Outward-facing CCW winding so perimeter skirts never back-face cull
-      indices.push(t0, b1, b0, t0, t1, b1);
-    }
-  };
-
-  const northEdge: number[] = [];
-  for (let c = 0; c < cols; c++) northEdge.push(c);
-  addSkirtEdge(northEdge, 0, -1);
-
-  const southEdge: number[] = [];
-  for (let c = cols - 1; c >= 0; c--) southEdge.push((rows - 1) * cols + c);
-  addSkirtEdge(southEdge, 0, 1);
-
-  const westEdge: number[] = [];
-  for (let r = rows - 1; r >= 0; r--) westEdge.push(r * cols);
-  addSkirtEdge(westEdge, -1, 0);
-
-  const eastEdge: number[] = [];
-  for (let r = 0; r < rows; r++) eastEdge.push(r * cols + (cols - 1));
-  addSkirtEdge(eastEdge, 1, 0);
-
-  baseGeo.dispose();
+  const raw = buildTerrainSurfaceBuffers({
+    rows,
+    cols,
+    elevationsM,
+    width,
+    depth,
+    metersToSceneY,
+    exaggeration,
+    baseElevM,
+    skirtDepth,
+  });
 
   const out = new THREE.BufferGeometry();
-  out.setAttribute('position', new THREE.BufferAttribute(posArr, 3));
-  out.setAttribute('normal', new THREE.BufferAttribute(normArr, 3));
-  out.setAttribute('uv', new THREE.BufferAttribute(uvArr, 2));
-  out.setIndex(indices);
-  out.userData = { rows, cols, skirtDepth };
+  out.setAttribute('position', new THREE.BufferAttribute(raw.pos, 3));
+  out.setAttribute('normal', new THREE.BufferAttribute(raw.norm, 3));
+  out.setAttribute('uv', new THREE.BufferAttribute(raw.uv, 2));
+  out.setIndex(new THREE.BufferAttribute(raw.index, 1));
+  out.userData = { rows, cols, width, depth, skirtDepth };
   out.computeBoundingSphere();
   return out;
 }
@@ -242,39 +160,28 @@ function updateTerrainGeometryHeights(
 ) {
   const { rows, cols, elevationsM } = payload;
   const posAttr = geo.attributes.position as THREE.BufferAttribute;
-  const baseCount = rows * cols;
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const idx = r * cols + c;
-      const elev = elevationsM[idx] ?? baseElevM;
-      const y = (elev - baseElevM) * metersToSceneY * exaggeration;
-      posAttr.setY(idx, y);
-    }
-  }
+  const normAttr = geo.attributes.normal as THREE.BufferAttribute;
+  const width = Number(geo.userData?.width ?? UNIT_TILE_WIDTH);
+  const depth = Number(geo.userData?.depth ?? UNIT_TILE_WIDTH);
   const skirtDepth = Number(geo.userData?.skirtDepth ?? 0);
-  if (skirtDepth > 0 && posAttr.count > baseCount) {
-    let cursor = baseCount;
-    const syncEdge = (edge: number[]) => {
-      for (const vi of edge) {
-        const y = posAttr.getY(vi);
-        posAttr.setY(cursor++, y);
-        posAttr.setY(cursor++, y - skirtDepth);
-      }
-    };
-    const northEdge: number[] = [];
-    for (let c = 0; c < cols; c++) northEdge.push(c);
-    syncEdge(northEdge);
-    const southEdge: number[] = [];
-    for (let c = cols - 1; c >= 0; c--) southEdge.push((rows - 1) * cols + c);
-    syncEdge(southEdge);
-    const westEdge: number[] = [];
-    for (let r = rows - 1; r >= 0; r--) westEdge.push(r * cols);
-    syncEdge(westEdge);
-    const eastEdge: number[] = [];
-    for (let r = 0; r < rows; r++) eastEdge.push(r * cols + (cols - 1));
-    syncEdge(eastEdge);
-  }
+
+  updateTerrainSurfaceHeights({
+    pos: posAttr.array as Float32Array,
+    norm: normAttr.array as Float32Array,
+    rows,
+    cols,
+    elevationsM,
+    width,
+    depth,
+    metersToSceneY,
+    exaggeration,
+    baseElevM,
+    skirtDepth,
+  });
+
   posAttr.needsUpdate = true;
+  normAttr.needsUpdate = true;
+  geo.computeBoundingSphere();
 }
 
 /**
@@ -573,7 +480,7 @@ export class GlobalTerrainStreamManager {
   }
 
   public raycastTerrain(raycaster: THREE.Raycaster): { point: THREE.Vector3; lat: number; lng: number } | null {
-    const targets: THREE.Object3D[] = [];
+    _rayTargets.length = 0;
     for (const chunk of this.activeChunks.values()) {
       const bs = chunk.terrainGeo.boundingSphere;
       if (bs) {
@@ -583,10 +490,11 @@ export class GlobalTerrainStreamManager {
           continue;
         }
       }
-      targets.push(chunk.terrainMesh);
+      _rayTargets.push(chunk.terrainMesh);
     }
-    if (targets.length === 0) return null;
-    const hits = raycaster.intersectObjects(targets, false);
+    if (_rayTargets.length === 0) return null;
+    const hits = raycaster.intersectObjects(_rayTargets, false);
+    _rayTargets.length = 0;
     if (hits.length === 0) return null;
     const pt = hits[0].point;
     const ll = this.worldXZToLatLng(pt.x, pt.z);
@@ -1224,20 +1132,45 @@ export class GlobalTerrainStreamManager {
     }
     this.fetchQueue.sort((a, b) => a.priority - b.priority);
 
-    if (this.activeChunks.size > MAX_GPU_CHUNKS) {
-      const evictCandidates = Array.from(this.activeChunks.values())
-        .filter((c) => !this.desiredKeys.has(c.key))
-        .sort((a, b) => a.lastUsedMs - b.lastUsedMs);
-      while (this.activeChunks.size > MAX_GPU_CHUNKS && evictCandidates.length > 0) {
-        const victim = evictCandidates.shift()!;
-        this.disposeChunk(victim);
-        this.activeChunks.delete(victim.key);
-      }
-    }
+    this.pruneNonDesiredChunks(74);
 
     this.refreshTier1Mask();
     this.pumpFetchQueue();
     this.emitCurrentStats(true);
+  }
+
+  private pruneNonDesiredChunks(targetMaxChunks = 74) {
+    let changed = false;
+    // Immediately retire stale Tier-1 tiles outside the current 7x7 mask once covered by Tier-2 or over cap
+    const staleTier1 = Array.from(this.activeChunks.values())
+      .filter((c) => c.tier === 1 && !this.desiredKeys.has(c.key))
+      .sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+
+    for (const c of staleTier1) {
+      const coveredByTier2 = this.activeChunks.has(getCoveringTier2Key(c.tx, c.ty));
+      if (!coveredByTier2 && this.activeChunks.size <= targetMaxChunks) {
+        continue;
+      }
+      this.disposeChunk(c);
+      this.activeChunks.delete(c.key);
+      changed = true;
+    }
+
+    if (this.activeChunks.size > targetMaxChunks) {
+      const staleOther = Array.from(this.activeChunks.values())
+        .filter((c) => !this.desiredKeys.has(c.key))
+        .sort((a, b) => a.lastUsedMs - b.lastUsedMs);
+      while (this.activeChunks.size > targetMaxChunks && staleOther.length > 0) {
+        const victim = staleOther.shift()!;
+        this.disposeChunk(victim);
+        this.activeChunks.delete(victim.key);
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      this.buildQueue = this.buildQueue.filter((key) => this.activeChunks.has(key));
+    }
   }
 
   private scheduleChunkRetry(spec: FetchQueueItem) {
@@ -1401,7 +1334,9 @@ export class GlobalTerrainStreamManager {
 
     const texture = new THREE.CanvasTexture(canvas);
     texture.colorSpace = THREE.SRGBColorSpace;
-    texture.anisotropy = this.maxAnisotropy;
+    texture.generateMipmaps = !this.isSoftwareGl;
+    texture.minFilter = this.isSoftwareGl ? THREE.LinearFilter : THREE.LinearMipmapLinearFilter;
+    texture.anisotropy = Math.min(this.maxAnisotropy, isCoreTile ? 4 : 2);
     texture.wrapS = THREE.ClampToEdgeWrapping;
     texture.wrapT = THREE.ClampToEdgeWrapping;
 
@@ -1533,6 +1468,7 @@ export class GlobalTerrainStreamManager {
       this.rebuildRouteRibbon();
     }
 
+    this.pruneNonDesiredChunks(74);
     this.onAssetUpdated?.();
     this.emitCurrentStats(false);
   }
